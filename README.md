@@ -57,3 +57,21 @@ cd work/abc-superbuild
    `ABC_CI_IMAGE` in `.gitlab-ci.yml`.
 6. Set `ABC_CACHE_URL=s3://<bucket>/abc-superbuild` as a CI/CD variable once the runners have an
    instance role with the permissions in `ci/iam-policy.example.json`.
+
+## Simulating the GitLab pipeline locally
+
+[gitlab-ci-local](https://github.com/firecow/gitlab-ci-local) runs `.gitlab-ci.yml` without a GitLab
+server, including the `cache:` sections, artifacts and `needs:`. It's an npm package, so it can be
+mirrored into the airgapped network. It also needs `rsync`.
+
+```bash
+npm install -g gitlab-ci-local
+cd work/abc-superbuild
+gitlab-ci-local --force-shell-executor --shell-isolation             # deps + build
+gitlab-ci-local --force-shell-executor --shell-isolation benchmark   # the manual job
+```
+
+`--shell-isolation` gives each job its own clean folder, like a real runner. Caches are kept in
+`.gitlab-ci-local/cache/` between runs, so commit a change and run it again to see the warm pipeline.
+Results on the test machine: cold pipeline 1.1 min; after an abc-apps commit 4.1 s (1 file
+recompiled); after a sub-b update 3.9 s (sub-b and sub-c rebuilt, sub-a and abc-shared from cache).

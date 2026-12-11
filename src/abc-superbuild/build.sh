@@ -56,13 +56,13 @@ Options:
 
 Environment:
   ABC_CACHE_URL        artifact cache: a folder, file:///folder or s3://bucket/prefix, or "off"
-                       (default: ~/.cache/abc-superbuild/artifacts)
+                       (default: ~/.cache/abc-superbuild/artifacts; in GitLab CI: ./.abc-artifacts)
   ABC_S3_ENDPOINT      custom S3 endpoint URL (VPC endpoint, GovCloud, MinIO)
   ABC_S3_ARGS          extra aws CLI arguments, e.g. "--region us-gov-west-1"
   ABC_CACHE_PUSH       1 (default) upload newly built packages, 0 = read-only
   ABC_CACHE_EPOCH      bump to invalidate every cached package (default: 1)
   ABC_COMPILER_LAUNCHER ccache (default if installed), sccache or none
-  CCACHE_DIR           ccache folder (default: ~/.cache/abc-superbuild/ccache)
+  CCACHE_DIR           ccache folder (default: ~/.cache/abc-superbuild/ccache; in GitLab CI: ./.ccache)
   ABC_CCACHE_REMOTE    1 = also restore/save the ccache folder through the artifact
                        cache (for CI runners without a GitLab cache)
   ABC_CUDA             auto (default), on or off
@@ -77,6 +77,13 @@ EOF
 BUILD_TYPE=${BUILD_TYPE:-Release}
 ABC_CUDA=${ABC_CUDA:-auto}
 ABC_CACHE_HOME=${ABC_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/abc-superbuild}
+if [[ -n ${CI_PROJECT_DIR:-} ]]; then   # set by GitLab CI (and gitlab-ci-local)
+  # In GitLab CI, keep both caches inside the checkout, where the job's
+  # cache: section saves and restores them (.ccache/, .abc-artifacts/).
+  # Setting ABC_CACHE_URL=s3://... moves the packages to S3 instead.
+  export CCACHE_DIR=${CCACHE_DIR:-$ROOT/.ccache}
+  ABC_CACHE_URL=${ABC_CACHE_URL:-$ROOT/.abc-artifacts}
+fi
 ABC_CACHE_URL=${ABC_CACHE_URL-$ABC_CACHE_HOME/artifacts}
 ABC_CACHE_PUSH=${ABC_CACHE_PUSH:-1}
 ABC_CACHE_EPOCH=${ABC_CACHE_EPOCH:-1}

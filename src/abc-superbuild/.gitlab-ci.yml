@@ -33,13 +33,14 @@ variables:
 
   BUILD_TYPE: Release
   ABC_CUDA: auto                                   # use "on" once the image has nvcc
-  ABC_CACHE_URL: $CI_PROJECT_DIR/.abc-artifacts    # or s3://your-bucket/abc-superbuild
+  # Packages go to .abc-artifacts/ in the checkout (saved by the GitLab cache
+  # below) unless ABC_CACHE_URL is set. For S3, set it here or as a CI/CD variable:
+  # ABC_CACHE_URL: s3://your-bucket/abc-superbuild
   # ABC_S3_ENDPOINT: https://bucket.vpce-xxxx.s3.us-east-1.vpce.amazonaws.com
   # ABC_S3_ARGS: --region us-east-1
   ABC_CACHE_EPOCH: "1"                             # bump to throw away all cached packages
 
-  CCACHE_DIR: $CI_PROJECT_DIR/.ccache
-  CCACHE_MAXSIZE: 5G
+  CCACHE_MAXSIZE: 5G                               # CCACHE_DIR defaults to .ccache/ in the checkout
 
 default:
   image: $ABC_CI_IMAGE
