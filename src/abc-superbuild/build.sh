@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+# abc-superbuild/build.sh — build the ABC stack with two layers of caching.
+#
+#   1. Package cache: dependency components (abc-shared, sub-a, sub-b, sub-c)
+#      are built once per *content key* and stored as tarballs in the artifact
+#      cache (a local folder or S3, see ci/cache.sh). Later builds, including
+#      fresh clones and new CI jobs, download them instead of building them.
+#      The key covers the component's source tree, the keys of its
+#      dependencies, the toolchain and the build options, so a change to sub-b
+#      automatically invalidates sub-c (which builds on sub-b) but not sub-a.
+#
+#   2. Compiler cache: every compile goes through ccache. abc-apps ("our"
+#      code) is always built from source, but unchanged files are cache hits
+#      even in a brand-new clone in a different folder.
+#
+# Run ./build.sh --help for options and environment variables.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=ci/cache.sh
+source "$ROOT/ci/cache.sh"
+
+# ---------------------------------------------------------------------------
+# Component graph. Order = build order. DEPS must list the *full* set of
+# packages a component needs on CMAKE_PREFIX_PATH (keep it transitive).
+# ---------------------------------------------------------------------------
+COMPONENTS=(abc-shared sub-a sub-b sub-c abc-apps)
+declare -A DEPS=(
+  [abc-shared]=""
+  [sub-a]="abc-shared"
+  [sub-b]="abc-shared"
+  [sub-c]="abc-shared sub-b"
+  [abc-apps]="abc-shared sub-a sub-b sub-c"
+)
+# Components cached as prebuilt packages. Everything else is built from source
+# every time (still through ccache) because it is under active development.
+PACKAGED=" ${ABC_PACKAGED:-abc-shared sub-a sub-b sub-c} "
+
+usage() {
+  cat <<'EOF'
+Usage: ./build.sh [options] [component...]
+
+Builds the named components (default: all) plus everything they depend on.
+Components: abc-shared sub-a sub-b sub-c abc-apps
+
+Options:
+  --deps-only          only build/fetch the packaged dependencies
+  --test               run ctest for components built from source (abc-apps)
+  --build-type TYPE    CMake build type (default: Release, env BUILD_TYPE)
+  -j N                 parallel jobs (default: number of CPUs)
+  --no-cache           don't use the artifact cache (ccache is still used)
+  --no-push            read from the artifact cache but never upload to it
+  --explain            print each component's cache key and what went into it, then exit
+  --clean              delete _build/ and _install/ first (caches are kept)
+  -h, --help           this help
+
+Environment:
+  ABC_CACHE_URL        artifact cache: a folder, file:///folder or s3://bucket/prefix, or "off"
+                       (default: ~/.cache/abc-superbuild/artifacts)
+  ABC_S3_ENDPOINT      custom S3 endpoint URL (VPC endpoint, GovCloud, MinIO)
+  ABC_S3_ARGS          extra aws CLI arguments, e.g. "--region us-gov-west-1"
+  ABC_CACHE_PUSH       1 (default) upload newly built packages, 0 = read-only
+  ABC_CACHE_EPOCH      bump to invalidate every cached package (default: 1)
+  ABC_COMPILER_LAUNCHER ccache (default if installed), sccache or none
+  CCACHE_DIR           ccache folder (default: ~/.cache/abc-superbuild/ccache)
+  ABC_CCACHE_REMOTE    1 = also restore/save the ccache folder through the artifact
+                       cache (for CI runners without a GitLab cache)
+  ABC_CUDA             auto (default), on or off
+  ABC_CMAKE_ARGS       extra CMake arguments for every component (part of the cache key)
+  ABC_PACKAGED         components to cache as packages (default: "abc-shared sub-a sub-b sub-c")
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+BUILD_TYPE=${BUILD_TYPE:-Release}
+ABC_CUDA=${ABC_CUDA:-auto}
+ABC_CACHE_HOME=${ABC_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/abc-superbuild}
+ABC_CACHE_URL=${ABC_CACHE_URL-$ABC_CACHE_HOME/artifacts}
+ABC_CACHE_PUSH=${ABC_CACHE_PUSH:-1}
+ABC_CACHE_EPOCH=${ABC_CACHE_EPOCH:-1}
+ABC_CMAKE_ARGS=${ABC_CMAKE_ARGS:-}
+ABC_CCACHE_REMOTE=${ABC_CCACHE_REMOTE:-0}
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+# Build and install folders stay inside ROOT so ccache's base_dir makes every
+# path relative, which is what lets a clone in another folder get cache hits.
+BUILD_DIR="$ROOT/_build"
+INSTALL_DIR="$ROOT/_install"
+
+DEPS_ONLY=0 RUN_TESTS=0 CLEAN=0 EXPLAIN=0
+TARGETS=()
+while (($#)); do
+  case $1 in
+    --deps-only) DEPS_ONLY=1 ;;
+    --test) RUN_TESTS=1 ;;
+    --build-type) BUILD_TYPE=$2; shift ;;
+    -j) JOBS=$2; shift ;;
+    -j*) JOBS=${1#-j} ;;
+    --no-cache) ABC_CACHE_URL=off ;;
+    --no-push) ABC_CACHE_PUSH=0 ;;
+    --explain) EXPLAIN=1 ;;
+    --clean) CLEAN=1 ;;
+    -h | --help) usage; exit 0 ;;
+    -*) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+    *)
+      [[ -v "DEPS[$1]" ]] || { echo "unknown component: $1" >&2; exit 2; }
+      TARGETS+=("$1") ;;
+  esac
+  shift
+done
+
+if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'; else B="" G="" Y="" C="" N=""; fi
+log() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
+now() { date +%s.%N; }
+elapsed() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
+
+cache_init
+export ABC_ROOT="$ROOT"   # used by AbcBuildDefaults.cmake for -ffile-prefix-map
+
+# ---------------------------------------------------------------------------
+# Compiler cache setup
+# ---------------------------------------------------------------------------
+if [[ -z ${ABC_COMPILER_LAUNCHER+x} ]]; then
+  if command -v ccache >/dev/null 2>&1; then ABC_COMPILER_LAUNCHER=ccache; else ABC_COMPILER_LAUNCHER=none; fi
+fi
+export ABC_COMPILER_LAUNCHER
+if [[ $ABC_COMPILER_LAUNCHER == ccache ]]; then
+  export CCACHE_DIR=${CCACHE_DIR:-$ABC_CACHE_HOME/ccache}
+  export CCACHE_BASEDIR=${CCACHE_BASEDIR:-$ROOT}
+  export CCACHE_NOHASHDIR=${CCACHE_NOHASHDIR:-true}
+  if [[ -z ${CCACHE_CONFIGPATH:-} && -f "$ROOT/abc-shared/config/ccache.conf" ]]; then
+    export CCACHE_CONFIGPATH="$ROOT/abc-shared/config/ccache.conf"
+  fi
+  mkdir -p "$CCACHE_DIR"
+fi
+
+if command -v ninja >/dev/null 2>&1; then GEN_ARGS=(-G Ninja); else GEN_ARGS=(); fi
+
+# ---------------------------------------------------------------------------
+# Cache keys
+# ---------------------------------------------------------------------------
+# Identity of a component's source: the git tree hash when the checkout is
+# clean (cheap and exact), otherwise a hash of every tracked + untracked file.
+declare -A KEY MANIFEST DIRTY
+source_id() {
+  local d=$1 status
+  if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    status=$(git -C "$d" status --porcelain --untracked-files=normal -- . 2>/dev/null || echo "?")
+    if [[ -z $status ]]; then
+      echo "git-tree $(git -C "$d" rev-parse 'HEAD:./')"
+      return
+    fi
+    echo "dirty $( (cd "$d" && git ls-files -z -co --exclude-standard -- . | LC_ALL=C sort -z |
+      xargs -0 -r sha256sum 2>/dev/null || true) | sha256sum | cut -c1-40)"
+    return
+  fi
+  echo "files $( (cd "$d" && find . -type f -not -path './.git/*' -not -path './build/*' -print0 | LC_ALL=C sort -z |
+    xargs -0 -r sha256sum) | sha256sum | cut -c1-40)"
+}
+
+find_nvcc() {
+  if [[ -n ${CUDACXX:-} ]]; then echo "$CUDACXX"
+  elif command -v nvcc >/dev/null 2>&1; then command -v nvcc
+  elif [[ -x /usr/local/cuda/bin/nvcc ]]; then echo /usr/local/cuda/bin/nvcc
+  fi
+}
+
+toolchain_fingerprint() {
+  local nvcc os
+  nvcc=$(find_nvcc)
+  os=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || uname -sr)
+  echo "os: $os $(uname -m)"
+  echo "cc: $("${CC:-cc}" --version 2>/dev/null | head -1)"
+  echo "cxx: $("${CXX:-c++}" --version 2>/dev/null | head -1)"
+  if [[ ${ABC_CUDA,,} != off && -n $nvcc ]]; then
+    echo "nvcc: $("$nvcc" --version 2>/dev/null | tail -1)"
+  else
+    echo "nvcc: none"
+  fi
+  echo "cmake: $(cmake --version | head -1)"
+  echo "generator: ${GEN_ARGS[*]:-default}"
+  echo "build_type: $BUILD_TYPE"
+  echo "abc_cuda: $ABC_CUDA"
+  echo "cmake_args: $ABC_CMAKE_ARGS"
+  echo "epoch: $ABC_CACHE_EPOCH"
+}
+TOOLCHAIN=$(toolchain_fingerprint)
+
+compute_key() {
+  local comp=$1 src d m dirty=0
+  [[ -n ${KEY[$comp]:-} ]] && return 0
+  src=$(source_id "$ROOT/$comp")
+  [[ $src == dirty* ]] && dirty=1
+  m="component: $comp"$'\n'"source: $src"$'\n'
+  for d in ${DEPS[$comp]}; do
+    compute_key "$d"
+    m+="dep $d: ${KEY[$d]}"$'\n'
+    [[ ${DIRTY[$d]} == 1 ]] && dirty=1
+  done
+  m+=$TOOLCHAIN
+  MANIFEST[$comp]=$m
+  DIRTY[$comp]=$dirty
+  KEY[$comp]=$(printf '%s\n' "$m" | sha256sum | cut -c1-24)
+}
+
+# ---------------------------------------------------------------------------
+# Build steps
+# ---------------------------------------------------------------------------
+declare -A RESULT SECS
+
+cmake_configure() { # <comp> <build-dir> [extra cmake args...]
+  local comp=$1 bdir=$2 d prefixes=()
+  shift 2
+  for d in ${DEPS[$comp]}; do prefixes+=("$INSTALL_DIR/$d"); done
+  local IFS=';'
+  local prefix_path="${prefixes[*]}"
+  unset IFS
+  # shellcheck disable=SC2086  # ABC_CMAKE_ARGS is intentionally word-split
+  cmake -S "$ROOT/$comp" -B "$bdir" "${GEN_ARGS[@]}" --no-warn-unused-cli \
+    -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+    -DCMAKE_PREFIX_PATH="$prefix_path" \
+    -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
+    -DABC_CUDA="$ABC_CUDA" \
+    -DABC_COMPILER_LAUNCHER="$ABC_COMPILER_LAUNCHER" \
+    "$@" $ABC_CMAKE_ARGS
+}
+
+build_package() {
+  local comp=$1 start key prefix
+  start=$(now)
+  compute_key "$comp"
+  key=${KEY[$comp]}
+  prefix="$INSTALL_DIR/$comp"
+
+  if [[ -f "$prefix/.abc-key" && $(<"$prefix/.abc-key") == "$key" ]]; then
+    RESULT[$comp]="up to date"; SECS[$comp]=$(elapsed "$start")
+    log "$comp ${G}up to date${N} (key $key)"
+    return
+  fi
+
+  rm -rf "$prefix"
+  if cache_fetch_dir "pkg/$comp/$key" "$prefix"; then
+    echo "$key" >"$prefix/.abc-key"
+    RESULT[$comp]="cache hit"; SECS[$comp]=$(elapsed "$start")
+    log "$comp ${G}cache hit${N} (key $key) in ${SECS[$comp]}s"
+    return
+  fi
+
+  log "$comp ${Y}cache miss${N} (key $key), building"
+  local bdir="$BUILD_DIR/$comp"
+  cmake_configure "$comp" "$bdir" -DCMAKE_INSTALL_PREFIX="$prefix"
+  cmake --build "$bdir" -j "$JOBS"
+  cmake --install "$bdir" >/dev/null
+  printf '%s\n' "${MANIFEST[$comp]}" >"$prefix/.abc-manifest"
+
+  local result="built"
+  if [[ ${DIRTY[$comp]} == 1 ]]; then
+    result="built (local changes, not uploaded)"
+  elif [[ $ABC_CACHE_PUSH == 1 ]] && cache_enabled; then
+    if cache_store_dir "$prefix" "pkg/$comp/$key"; then result="built + uploaded"; else result="built (upload failed)"; fi
+  fi
+  echo "$key" >"$prefix/.abc-key"
+  RESULT[$comp]=$result; SECS[$comp]=$(elapsed "$start")
+  log "$comp ${C}$result${N} in ${SECS[$comp]}s"
+}
+
+build_from_source() {
+  local comp=$1 start bdir
+  bdir="$BUILD_DIR/$comp"
+  start=$(now)
+  log "$comp building from source"
+  cmake_configure "$comp" "$bdir" -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR/$comp"
+  cmake --build "$bdir" -j "$JOBS"
+  local result="built"
+  if ((RUN_TESTS)) && [[ -f "$bdir/CTestTestfile.cmake" ]]; then
+    ctest --test-dir "$bdir" --output-on-failure -j "$JOBS" --output-junit ctest-junit.xml
+    result="built + tested"
+  fi
+  RESULT[$comp]=$result; SECS[$comp]=$(elapsed "$start")
+  log "$comp ${C}$result${N} in ${SECS[$comp]}s"
+}
+
+# ccache folder snapshot through the artifact cache (ABC_CCACHE_REMOTE=1).
+ccache_branch() { echo "${CI_COMMIT_REF_SLUG:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo local)}"; }
+ccache_restore() {
+  [[ $ABC_CCACHE_REMOTE == 1 && $ABC_COMPILER_LAUNCHER == ccache ]] && cache_enabled || return 0
+  local branch default=${CI_DEFAULT_BRANCH:-main}
+  branch=$(ccache_branch)
+  if cache_fetch_dir "ccache/$BUILD_TYPE/$branch" "$CCACHE_DIR" ||
+     cache_fetch_dir "ccache/$BUILD_TYPE/$default" "$CCACHE_DIR"; then
+    log "ccache folder restored from artifact cache"
+  fi
+}
+ccache_save() {
+  [[ $ABC_CCACHE_REMOTE == 1 && $ABC_COMPILER_LAUNCHER == ccache && $ABC_CACHE_PUSH == 1 ]] && cache_enabled || return 0
+  ccache --cleanup >/dev/null 2>&1 || true
+  cache_store_dir "$CCACHE_DIR" "ccache/$BUILD_TYPE/$(ccache_branch)" && log "ccache folder saved to artifact cache"
+}
+
+ccache_summary() {
+  [[ $ABC_COMPILER_LAUNCHER == ccache ]] || { echo "compiler cache: $ABC_COMPILER_LAUNCHER"; return; }
+  local stats hits misses
+  if stats=$(ccache --print-stats 2>/dev/null); then
+    hits=$(awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}' <<<"$stats")
+    misses=$(awk -F'\t' '$1=="cache_miss"{s+=$2} END{print s+0}' <<<"$stats")
+    CCACHE_HITS=$hits CCACHE_MISSES=$misses
+    awk -v h="$hits" -v m="$misses" 'BEGIN {
+      t = h + m; printf "ccache: %d hits, %d misses (%.0f%% hit rate)\n", h, m, t ? 100 * h / t : 0 }'
+  else
+    ccache -s | head -5
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+if ((${#TARGETS[@]} == 0)); then TARGETS=("${COMPONENTS[@]}"); fi
+declare -A WANT
+add_with_deps() { local d; for d in ${DEPS[$1]}; do WANT[$d]=1; done; WANT[$1]=1; }
+for t in "${TARGETS[@]}"; do add_with_deps "$t"; done
+SELECTED=()
+for c in "${COMPONENTS[@]}"; do
+  [[ -n ${WANT[$c]:-} ]] || continue
+  if ((DEPS_ONLY)) && [[ $PACKAGED != *" $c "* ]]; then continue; fi
+  SELECTED+=("$c")
+done
+
+if ((EXPLAIN)); then
+  for c in "${SELECTED[@]}"; do
+    [[ $PACKAGED == *" $c "* ]] || continue
+    compute_key "$c"
+    printf '%s%s%s  key %s  object pkg/%s/%s\n%s\n\n' "$B" "$c" "$N" "${KEY[$c]}" "$c" "${KEY[$c]}" "${MANIFEST[$c]}"
+  done
+  exit 0
+fi
+
+if ((CLEAN)); then rm -rf "$BUILD_DIR" "$INSTALL_DIR"; fi
+mkdir -p "$BUILD_DIR" "$INSTALL_DIR"
+
+log "artifact cache: $(cache_describe)   compiler cache: $ABC_COMPILER_LAUNCHER${CCACHE_DIR:+ ($CCACHE_DIR)}"
+TOTAL_START=$(now)
+ccache_restore
+[[ $ABC_COMPILER_LAUNCHER == ccache ]] && ccache --zero-stats >/dev/null
+
+for c in "${SELECTED[@]}"; do
+  if [[ $PACKAGED == *" $c "* ]]; then build_package "$c"; else build_from_source "$c"; fi
+done
+
+ccache_save
+TOTAL=$(elapsed "$TOTAL_START")
+
+# ---------------------------------------------------------------------------
+# Report (also written to _build/build-report.txt and _build/metrics.txt)
+# ---------------------------------------------------------------------------
+CCACHE_HITS=0 CCACHE_MISSES=0
+{
+  printf '\n%-12s %-38s %8s\n' component result seconds
+  printf '%-12s %-38s %8s\n' ------------ -------------------------------------- --------
+  for c in "${SELECTED[@]}"; do printf '%-12s %-38s %8s\n' "$c" "${RESULT[$c]}" "${SECS[$c]}"; done
+  printf '%-12s %-38s %8s\n' total "" "$TOTAL"
+  ccache_summary
+} | tee "$BUILD_DIR/build-report.txt"
+ccache_summary >/dev/null   # sets CCACHE_HITS / CCACHE_MISSES in this shell
+
+{
+  for c in "${SELECTED[@]}"; do
+    printf 'abc_build_seconds{component="%s"} %s\n' "$c" "${SECS[$c]}"
+  done
+  printf 'abc_build_total_seconds %s\n' "$TOTAL"
+  printf 'abc_ccache_hits %s\nabc_ccache_misses %s\n' "$CCACHE_HITS" "$CCACHE_MISSES"
+} >"$BUILD_DIR/metrics.txt"

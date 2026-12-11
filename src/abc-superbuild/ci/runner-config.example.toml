@@ -1,0 +1,25 @@
+# Excerpt for /etc/gitlab-runner/config.toml on the EC2 runners.
+# Makes GitLab's job cache (used for the ccache folder) live in S3 and be
+# shared by every runner, instead of on one runner's local disk.
+
+[[runners]]
+  name = "abc-ec2"
+  executor = "docker"            # "shell" also works; see custom_build_dir below
+
+  # Allows GIT_CLONE_PATH in .gitlab-ci.yml (on by default for docker,
+  # off for shell executors).
+  [runners.custom_build_dir]
+    enabled = true
+
+  [runners.cache]
+    Type = "s3"
+    Shared = true                # all runners read/write the same cache
+    [runners.cache.s3]
+      ServerAddress = "s3.amazonaws.com"          # or your S3 VPC endpoint / GovCloud host
+      BucketName = "yourco-ci-cache"
+      BucketLocation = "us-east-1"
+      AuthenticationType = "iam"                  # use the EC2 instance role, no stored keys
+
+  [runners.docker]
+    image = "registry.example.internal/abc/build:cuda12-gcc13"
+    pull_policy = ["if-not-present"]

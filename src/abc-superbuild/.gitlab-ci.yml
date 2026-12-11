@@ -1,0 +1,110 @@
+# abc-superbuild CI
+#
+# Two cache layers, same as local builds (see build.sh):
+#   * dependency packages (abc-shared, sub-a, sub-b, sub-c) -> artifact cache (ABC_CACHE_URL)
+#   * compiled files                                          -> ccache, saved with GitLab's cache
+#
+# Switching the artifact cache to S3: set ABC_CACHE_URL to s3://<bucket>/<prefix>
+# (here or as a CI/CD variable). The runner's EC2 instance role provides credentials.
+# Until then the packages are kept in .abc-artifacts/ inside GitLab's cache.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages: [deps, build, benchmark]
+
+variables:
+  # Build image from your internal registry (see ci/Dockerfile).
+  ABC_CI_IMAGE: registry.example.internal/abc/build:cuda12-gcc13
+
+  # Submodules: relative URLs in .gitmodules (../sub-a.git) are resolved
+  # against this GitLab instance and cloned with the job token.
+  GIT_SUBMODULE_STRATEGY: recursive
+  GIT_SUBMODULE_DEPTH: 1
+  GIT_DEPTH: 20
+  # Fixed clone path, so compile paths are identical between jobs and
+  # runners (needs custom_build_dir enabled on shell-executor runners).
+  GIT_CLONE_PATH: $CI_BUILDS_DIR/abc/abc-superbuild
+
+  BUILD_TYPE: Release
+  ABC_CUDA: auto                                   # use "on" once the image has nvcc
+  ABC_CACHE_URL: $CI_PROJECT_DIR/.abc-artifacts    # or s3://your-bucket/abc-superbuild
+  # ABC_S3_ENDPOINT: https://bucket.vpce-xxxx.s3.us-east-1.vpce.amazonaws.com
+  # ABC_S3_ARGS: --region us-east-1
+  ABC_CACHE_EPOCH: "1"                             # bump to throw away all cached packages
+
+  CCACHE_DIR: $CI_PROJECT_DIR/.ccache
+  CCACHE_MAXSIZE: 5G
+
+default:
+  image: $ABC_CI_IMAGE
+  tags: [abc-ec2]          # your EC2 runner tag
+  interruptible: true
+
+# GitLab cache: ccache files (and the local package cache while ABC_CACHE_URL
+# isn't S3). Configure the runner's [runners.cache] with Type = "s3" and
+# Shared = true so every runner shares it (see ci/runner-config.example.toml).
+.caches:
+  cache:
+    - key: ccache-$BUILD_TYPE-$CI_COMMIT_REF_SLUG
+      fallback_keys:
+        - ccache-$BUILD_TYPE-$CI_DEFAULT_BRANCH    # new branches start from the default branch's cache
+      paths: [.ccache/]
+      when: always
+    - key: abc-artifacts-$BUILD_TYPE
+      paths: [.abc-artifacts/]
+      when: always
+
+# Builds or downloads the dependency packages. Usually a few seconds: it only
+# builds a subcontractor repo when its submodule commit actually changed.
+deps:
+  stage: deps
+  extends: .caches
+  script:
+    - ./build.sh --deps-only
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths: [_build/build-report.txt]
+    reports:
+      metrics: _build/metrics.txt
+
+# Builds abc-apps from source (ccache makes unchanged files instant) and runs the tests.
+build:
+  stage: build
+  extends: .caches
+  needs: [deps]
+  script:
+    - ./build.sh --test
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - _build/build-report.txt
+      - _build/abc-apps/abc-pipeline
+    reports:
+      junit: _build/abc-apps/ctest-junit.xml
+      metrics: _build/metrics.txt
+
+# Cold vs. warm build comparison. Uses its own temporary caches.
+# Run it by hand, or set RUN_BENCHMARK=1 on a scheduled pipeline.
+benchmark:
+  stage: benchmark
+  needs: []
+  rules:
+    - if: $RUN_BENCHMARK == "1"
+    - when: manual
+      allow_failure: true
+  script:
+    - ./bench.sh
+  artifacts:
+    when: always
+    expire_in: 1 month
+    paths: [_build/bench-report.txt]
+    reports:
+      metrics: _build/bench-metrics.txt
