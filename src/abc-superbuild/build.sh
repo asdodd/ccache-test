@@ -51,6 +51,8 @@ Options:
   --no-cache           don't use the artifact cache (ccache is still used)
   --no-push            read from the artifact cache but never upload to it
   --explain            print each component's cache key and what went into it, then exit
+  --why                on a package cache miss, also show how the key differs from the
+                       closest cached build of that package (env: ABC_WHY_MISS=1)
   --clean              delete _build/ and _install/ first (caches are kept)
   -h, --help           this help
 
@@ -66,6 +68,13 @@ Environment:
   ABC_CCACHE_REMOTE    1 = also restore/save the ccache folder through the artifact
                        cache (for CI runners without a GitLab cache)
   ABC_CUDA             auto (default), on or off
+  ABC_CUDA_ARCHS       GPU architectures to build CUDA code for (default "75;80;86").
+                       Use one value (e.g. 86) for fast dev/CI builds. Part of the cache key.
+  ABC_CUDA_ARCHS_<C>   per-component override, e.g. ABC_CUDA_ARCHS_SUB_A=80
+                       (for a subcontractor that ships a fixed architecture list)
+  ABC_ALLOW_ARCH_MISMATCH  1 = warn instead of failing when a CUDA component and a CUDA
+                       dependency use different architectures (default 0: fail early)
+  ABC_LINKER           auto (default: mold, then lld), mold, lld or default
   ABC_CMAKE_ARGS       extra CMake arguments for every component (part of the cache key)
   ABC_PACKAGED         components to cache as packages (default: "abc-shared sub-a sub-b sub-c")
 EOF
@@ -76,6 +85,8 @@ EOF
 # ---------------------------------------------------------------------------
 BUILD_TYPE=${BUILD_TYPE:-Release}
 ABC_CUDA=${ABC_CUDA:-auto}
+ABC_CUDA_ARCHS=${ABC_CUDA_ARCHS:-75;80;86}
+ABC_ALLOW_ARCH_MISMATCH=${ABC_ALLOW_ARCH_MISMATCH:-0}
 ABC_CACHE_HOME=${ABC_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/abc-superbuild}
 if [[ -n ${CI_PROJECT_DIR:-} ]]; then   # set by GitLab CI (and gitlab-ci-local)
   # In GitLab CI, keep both caches inside the checkout, where the job's
@@ -107,6 +118,7 @@ while (($#)); do
     --no-cache) ABC_CACHE_URL=off ;;
     --no-push) ABC_CACHE_PUSH=0 ;;
     --explain) EXPLAIN=1 ;;
+    --why) ABC_WHY_MISS=1 ;;
     --clean) CLEAN=1 ;;
     -h | --help) usage; exit 0 ;;
     -*) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -117,7 +129,7 @@ while (($#)); do
   shift
 done
 
-if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'; else B="" G="" Y="" C="" N=""; fi
+if [[ -t 1 ]]; then R=$'\e[31m' B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'; else R="" B="" G="" Y="" C="" N=""; fi
 log() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
 now() { date +%s.%N; }
 elapsed() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
@@ -173,6 +185,95 @@ find_nvcc() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# CUDA architectures. Every component that contains CUDA sources is built for a
+# set of GPU architectures. A follow-on component must use the same set as the
+# CUDA components it depends on, otherwise device code can end up missing for
+# the GPUs the final binary is expected to run on. This is checked before
+# anything is built (preflight_cuda_archs) and again against what each
+# installed dependency recorded about itself (verify_dep_build_info).
+# ---------------------------------------------------------------------------
+norm_archs() { tr ',; ' '\n\n\n\n' <<<"$1" | grep -v '^$' | sort -un | paste -sd';' -; }
+
+comp_archs() { # <comp> -> normalized arch list for that component
+  local var="ABC_CUDA_ARCHS_$(tr 'a-z-' 'A-Z_' <<<"$1")"
+  norm_archs "${!var:-$ABC_CUDA_ARCHS}"
+}
+
+has_cuda() { # <comp> -> success if the component has .cu/.cuh sources
+  [[ -n $(find "$ROOT/$1" -path '*/.git' -prune -o -path '*/build' -prune -o \
+    \( -name '*.cu' -o -name '*.cuh' \) -print -quit 2>/dev/null) ]]
+}
+
+cuda_active() { [[ ${ABC_CUDA,,} != off ]]; }
+
+arch_mismatches=0
+arch_msgs=()
+arch_problem() { arch_msgs+=("$*"); arch_mismatches=$((arch_mismatches + 1)); }
+
+preflight_cuda_archs() { # <components...>  fail before building anything
+  cuda_active || return 0
+  local c d
+  arch_mismatches=0; arch_msgs=()
+  for c in "$@"; do
+    has_cuda "$c" || continue
+    for d in ${DEPS[$c]}; do
+      has_cuda "$d" || continue
+      if [[ $(comp_archs "$c") != "$(comp_archs "$d")" ]]; then
+        arch_problem "CUDA architecture mismatch: $c would be built for sm_$(comp_archs "$c" | sed 's/;/, sm_/g')" \
+          "but its dependency $d is built for sm_$(comp_archs "$d" | sed 's/;/, sm_/g')."
+      fi
+    done
+  done
+  finish_arch_check
+}
+
+verify_dep_build_info() { # <comp>  check what installed dependencies actually recorded
+  cuda_active || return 0
+  has_cuda "$1" || return 0
+  local d f built
+  arch_mismatches=0; arch_msgs=()
+  for d in ${DEPS[$1]}; do
+    f="$INSTALL_DIR/$d/.abc-build-info"
+    [[ -f $f ]] || continue
+    built=$(sed -n 's/^cuda_archs=//p' "$f")
+    [[ -z $built || $built == none ]] && continue
+    if [[ $built != "$(comp_archs "$1")" ]]; then
+      arch_problem "$d was built for sm_${built//;/, sm_} (recorded in $f)" \
+        "but $1 is being built for sm_$(comp_archs "$1" | sed 's/;/, sm_/g')."
+    fi
+  done
+  finish_arch_check
+}
+
+finish_arch_check() {
+  ((arch_mismatches)) || return 0
+  local m
+  if [[ $ABC_ALLOW_ARCH_MISMATCH == 1 ]]; then
+    for m in "${arch_msgs[@]}"; do echo "${Y}warning:${N} $m (continuing: ABC_ALLOW_ARCH_MISMATCH=1)" >&2; done
+    arch_msgs=()
+    return 0
+  fi
+  for m in "${arch_msgs[@]}"; do echo "${R}error:${N} $m" >&2; done
+  cat >&2 <<MSG
+Fix: build the dependency and the follow-on components for the same architectures
+(ABC_CUDA_ARCHS / ABC_CUDA_ARCHS_<COMPONENT>), or set ABC_ALLOW_ARCH_MISMATCH=1 if the
+difference is intentional. Nothing was built.
+MSG
+  exit 3
+}
+
+write_build_info() { # <comp> <prefix>  record how the package was built, inside the package
+  local comp=$1 prefix=$2 archs=none
+  if cuda_active && has_cuda "$comp" && [[ -n $(find_nvcc) ]]; then archs=$(comp_archs "$comp"); fi
+  {
+    echo "component=$comp"
+    echo "cuda_archs=$archs"
+    echo "build_type=$BUILD_TYPE"
+    echo "compiler=$("${CXX:-c++}" --version 2>/dev/null | head -1)"
+  } >"$prefix/.abc-build-info"
+}
+
 toolchain_fingerprint() {
   local nvcc os
   nvcc=$(find_nvcc)
@@ -205,6 +306,7 @@ compute_key() {
     m+="dep $d: ${KEY[$d]}"$'\n'
     [[ ${DIRTY[$d]} == 1 ]] && dirty=1
   done
+  if cuda_active && has_cuda "$comp"; then m+="cuda_archs: $(comp_archs "$comp")"$'\n'; fi
   m+=$TOOLCHAIN
   MANIFEST[$comp]=$m
   DIRTY[$comp]=$dirty
@@ -223,6 +325,9 @@ cmake_configure() { # <comp> <build-dir> [extra cmake args...]
   local IFS=';'
   local prefix_path="${prefixes[*]}"
   unset IFS
+  local extra=()
+  if cuda_active && has_cuda "$comp"; then extra+=("-DCMAKE_CUDA_ARCHITECTURES=$(comp_archs "$comp")"); fi
+  if [[ -n ${ABC_LINKER:-} ]]; then extra+=("-DABC_LINKER=$ABC_LINKER"); fi
   # shellcheck disable=SC2086  # ABC_CMAKE_ARGS is intentionally word-split
   cmake -S "$ROOT/$comp" -B "$bdir" "${GEN_ARGS[@]}" --no-warn-unused-cli \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
@@ -230,7 +335,21 @@ cmake_configure() { # <comp> <build-dir> [extra cmake args...]
     -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
     -DABC_CUDA="$ABC_CUDA" \
     -DABC_COMPILER_LAUNCHER="$ABC_COMPILER_LAUNCHER" \
-    "$@" $ABC_CMAKE_ARGS
+    "${extra[@]}" "$@" $ABC_CMAKE_ARGS
+}
+
+# On a miss, show what differs from the most recently used cached build of the
+# same package. Every package carries the manifest its key was computed from.
+explain_miss() {
+  local comp=$1 newest tmp
+  newest=$(cache_newest "pkg/$comp") || { echo "    no earlier build of $comp in the artifact cache"; return 0; }
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/abc-why.XXXXXX")
+  if ABC_CACHE_NO_REFRESH=1 cache_fetch_dir "$newest" "$tmp" && [[ -f $tmp/.abc-manifest ]]; then
+    echo "    closest cached build: ${newest##*/}; differences (now vs cache):"
+    diff <(printf '%s\n' "${MANIFEST[$comp]}") "$tmp/.abc-manifest" | grep '^[<>]' |
+      sed -e 's/^< /      now:   /' -e 's/^> /      cache: /' || true
+  fi
+  rm -rf "$tmp"
 }
 
 build_package() {
@@ -255,11 +374,14 @@ build_package() {
   fi
 
   log "$comp ${Y}cache miss${N} (key $key), building"
+  if [[ ${ABC_WHY_MISS:-0} == 1 ]]; then explain_miss "$comp"; fi
+  verify_dep_build_info "$comp"
   local bdir="$BUILD_DIR/$comp"
   cmake_configure "$comp" "$bdir" -DCMAKE_INSTALL_PREFIX="$prefix"
   cmake --build "$bdir" -j "$JOBS"
   cmake --install "$bdir" >/dev/null
   printf '%s\n' "${MANIFEST[$comp]}" >"$prefix/.abc-manifest"
+  write_build_info "$comp" "$prefix"
 
   local result="built"
   if [[ ${DIRTY[$comp]} == 1 ]]; then
@@ -277,6 +399,7 @@ build_from_source() {
   bdir="$BUILD_DIR/$comp"
   start=$(now)
   log "$comp building from source"
+  verify_dep_build_info "$comp"
   cmake_configure "$comp" "$bdir" -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR/$comp"
   cmake --build "$bdir" -j "$JOBS"
   local result="built"
@@ -289,20 +412,25 @@ build_from_source() {
 }
 
 # ccache folder snapshot through the artifact cache (ABC_CCACHE_REMOTE=1).
+# Snapshots are only restored when the compile-relevant toolchain matches, so a
+# runner never downloads a ccache folder full of entries it cannot hit.
+ccache_tool_id() {
+  { grep -E '^(os|cc|cxx|nvcc|build_type):' <<<"$TOOLCHAIN"; echo "archs: $ABC_CUDA_ARCHS"; } | sha256sum | cut -c1-10
+}
 ccache_branch() { echo "${CI_COMMIT_REF_SLUG:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo local)}"; }
 ccache_restore() {
   [[ $ABC_CCACHE_REMOTE == 1 && $ABC_COMPILER_LAUNCHER == ccache ]] && cache_enabled || return 0
   local branch default=${CI_DEFAULT_BRANCH:-main}
   branch=$(ccache_branch)
-  if cache_fetch_dir "ccache/$BUILD_TYPE/$branch" "$CCACHE_DIR" ||
-     cache_fetch_dir "ccache/$BUILD_TYPE/$default" "$CCACHE_DIR"; then
+  if cache_fetch_dir "ccache/$(ccache_tool_id)/$branch" "$CCACHE_DIR" ||
+     cache_fetch_dir "ccache/$(ccache_tool_id)/$default" "$CCACHE_DIR"; then
     log "ccache folder restored from artifact cache"
   fi
 }
 ccache_save() {
   [[ $ABC_CCACHE_REMOTE == 1 && $ABC_COMPILER_LAUNCHER == ccache && $ABC_CACHE_PUSH == 1 ]] && cache_enabled || return 0
   ccache --cleanup >/dev/null 2>&1 || true
-  cache_store_dir "$CCACHE_DIR" "ccache/$BUILD_TYPE/$(ccache_branch)" && log "ccache folder saved to artifact cache"
+  cache_store_dir "$CCACHE_DIR" "ccache/$(ccache_tool_id)/$(ccache_branch)" && log "ccache folder saved to artifact cache"
 }
 
 ccache_summary() {
@@ -344,6 +472,8 @@ fi
 
 if ((CLEAN)); then rm -rf "$BUILD_DIR" "$INSTALL_DIR"; fi
 mkdir -p "$BUILD_DIR" "$INSTALL_DIR"
+
+preflight_cuda_archs "${SELECTED[@]}"
 
 log "artifact cache: $(cache_describe)   compiler cache: $ABC_COMPILER_LAUNCHER${CCACHE_DIR:+ ($CCACHE_DIR)}"
 TOTAL_START=$(now)

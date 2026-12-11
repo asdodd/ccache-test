@@ -32,6 +32,12 @@ variables:
   GIT_CLONE_PATH: $CI_BUILDS_DIR/abc/abc-superbuild
 
   BUILD_TYPE: Release
+  # GPU architectures for CUDA code (see docs/SPEED.md). Use one value, e.g. "86",
+  # for fast dev/CI pipelines; keep the full list for release builds.
+  ABC_CUDA_ARCHS: "75;80;86"
+  # Bump together with the build image or ABC_CUDA_ARCHS: part of the ccache cache key.
+  ABC_TOOLCHAIN_TAG: cuda12-gcc13
+  ABC_WHY_MISS: "1"        # on a package cache miss, log how it differs from the closest cached build
   ABC_CUDA: auto                                   # use "on" once the image has nvcc
   # Packages go to .abc-artifacts/ in the checkout (saved by the GitLab cache
   # below) unless ABC_CACHE_URL is set. For S3, set it here or as a CI/CD variable:
@@ -52,9 +58,9 @@ default:
 # Shared = true so every runner shares it (see ci/runner-config.example.toml).
 .caches:
   cache:
-    - key: ccache-$BUILD_TYPE-$CI_COMMIT_REF_SLUG
+    - key: ccache-$ABC_TOOLCHAIN_TAG-$BUILD_TYPE-$CI_COMMIT_REF_SLUG
       fallback_keys:
-        - ccache-$BUILD_TYPE-$CI_DEFAULT_BRANCH    # new branches start from the default branch's cache
+        - ccache-$ABC_TOOLCHAIN_TAG-$BUILD_TYPE-$CI_DEFAULT_BRANCH   # new branches start from the default branch's cache
       paths: [.ccache/]
       when: always
     - key: abc-artifacts-$BUILD_TYPE
@@ -91,6 +97,19 @@ build:
     reports:
       junit: _build/abc-apps/ctest-junit.xml
       metrics: _build/metrics.txt
+
+# Deletes cached packages not used in 30 days (see ci/prune-cache.sh).
+# Add a pipeline schedule in GitLab (CI/CD > Schedules) with PRUNE_CACHE=1,
+# e.g. nightly. Safe to run any time; it only removes stale pkg/ objects.
+prune-cache:
+  stage: benchmark
+  needs: []
+  rules:
+    - if: $PRUNE_CACHE == "1"
+    - when: manual
+      allow_failure: true
+  script:
+    - ci/prune-cache.sh --days "${PRUNE_DAYS:-30}"
 
 # Cold vs. warm build comparison. Uses its own temporary caches.
 # Run it by hand, or set RUN_BENCHMARK=1 on a scheduled pipeline.

@@ -61,6 +61,22 @@ All C, C++ and CUDA compiles go through ccache (set up in `abc-shared/cmake/AbcB
 Fresh clones give every file a new timestamp. CMake and Ninja then recompile everything, but each
 compile is a ccache hit, which is fast.
 
+## GPU architectures
+
+CUDA components are built for `ABC_CUDA_ARCHS` (default `75;80;86`), or for `ABC_CUDA_ARCHS_<COMPONENT>`
+(for example `ABC_CUDA_ARCHS_SUB_A=80`). The list is part of the package key and is recorded inside each installed
+package. A CUDA component that depends on another CUDA component built for **different** architectures fails before
+anything is built (exit code 3); standalone CMake builds fail at configure time. `ABC_ALLOW_ARCH_MISMATCH=1` makes it a
+warning. For fast dev/CI builds use one architecture, e.g. `ABC_CUDA_ARCHS=86`.
+
+## Cache expiry and diagnostics
+
+- A cache hit refreshes the package's timestamp (once a day at most); `ci/prune-cache.sh --days 30 [--dry-run]` deletes
+  packages that haven't been used for 30 days, locally or in S3. The `prune-cache` CI job runs it on a schedule.
+- `./build.sh --explain` shows what goes into each key; `./build.sh --why` shows, for each miss, how the key differs
+  from the closest cached build.
+- Details: `../docs/CACHING.md`. Speed-up ideas: `../docs/SPEED.md`.
+
 ## Switching the artifact cache between local and S3
 
 | `ABC_CACHE_URL`                       | Where packages go                                    |

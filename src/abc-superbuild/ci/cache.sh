@@ -85,7 +85,9 @@ cache_store_dir() {
 }
 
 # cache_fetch_dir <name> <dir>   download <name>.<ext> and unpack into <dir>.
-# Returns 1 on a cache miss.
+# Returns 1 on a cache miss. On a hit, refreshes the object's last-modified
+# time (at most once a day) so that "prune by age" means "prune by last use",
+# not "prune by creation" — a package used every day never expires.
 cache_fetch_dir() {
   cache_enabled || return 1
   local name=$1 dir=$2 ext tmp err
@@ -93,11 +95,15 @@ cache_fetch_dir() {
     case $CACHE_BACKEND in
       local)
         [[ -f "$CACHE_ROOT/$name.$ext" ]] || continue
-        _cache_unpack "$ext" "$dir" <"$CACHE_ROOT/$name.$ext" && return 0 ;;
+        if _cache_unpack "$ext" "$dir" <"$CACHE_ROOT/$name.$ext"; then
+          cache_touch "$name.$ext"; return 0
+        fi ;;
       s3)
         tmp=$(mktemp "${TMPDIR:-/tmp}/abc-cache.XXXXXX")
         if err=$(_cache_aws cp "$CACHE_ROOT/$name.$ext" "$tmp" 2>&1); then
-          _cache_unpack "$ext" "$dir" <"$tmp" && { rm -f "$tmp"; return 0; }
+          if _cache_unpack "$ext" "$dir" <"$tmp"; then
+            rm -f "$tmp"; cache_touch "$name.$ext"; return 0
+          fi
         elif [[ $err != *"404"* && $err != *"Not Found"* ]]; then
           echo "cache: warning: S3 download failed: $err" >&2   # auth/network problems are worth seeing
         fi
@@ -105,4 +111,76 @@ cache_fetch_dir() {
     esac
   done
   return 1
+}
+
+# How long before a used object's timestamp is refreshed again (seconds).
+# Default 1 day: refreshing on every hit would be wasteful, and prune windows
+# are measured in weeks, so a day's resolution is plenty.
+ABC_CACHE_REFRESH_AFTER=${ABC_CACHE_REFRESH_AFTER:-86400}
+# Set ABC_CACHE_NO_REFRESH=1 to skip refresh-on-hit entirely (e.g. on a
+# read-only mirror, or an S3 bucket where the role can't overwrite objects).
+
+_cache_age() { # <relpath> -> seconds since last modified, or empty if unknown
+  local rel=$1 now mtime lm
+  now=$(date +%s)
+  case $CACHE_BACKEND in
+    local)
+      mtime=$(stat -c %Y "$CACHE_ROOT/$rel" 2>/dev/null || stat -f %m "$CACHE_ROOT/$rel" 2>/dev/null) || return
+      echo $((now - mtime)) ;;
+    s3)
+      lm=$(_cache_aws_api head-object "$rel" --query LastModified --output text 2>/dev/null) || return
+      mtime=$(date -d "$lm" +%s 2>/dev/null) || return
+      echo $((now - mtime)) ;;
+  esac
+}
+
+# cache_touch <relpath>   bump the object's last-modified time to now, but only
+# if it hasn't been refreshed within ABC_CACHE_REFRESH_AFTER seconds.
+cache_touch() {
+  [[ ${ABC_CACHE_NO_REFRESH:-0} == 1 ]] && return 0
+  cache_enabled || return 0
+  local rel=$1 age
+  age=$(_cache_age "$rel")
+  [[ -n $age && $age -lt $ABC_CACHE_REFRESH_AFTER ]] && return 0
+  case $CACHE_BACKEND in
+    local) touch "$CACHE_ROOT/$rel" 2>/dev/null || true ;;
+    s3)
+      # Copy the object onto itself to reset LastModified. Needs s3:PutObject
+      # and s3:GetObject (already in the CI policy). Best-effort.
+      _cache_aws cp "$CACHE_ROOT/$rel" "$CACHE_ROOT/$rel" \
+        --metadata-directive REPLACE --metadata abc-refreshed="$(date -u +%FT%TZ)" >/dev/null 2>&1 || true ;;
+  esac
+}
+
+# aws s3api helper that splits CACHE_ROOT (s3://bucket/prefix) into --bucket/--key.
+_cache_aws_api() { # <api-subcommand> <relpath> [extra args...]
+  local sub=$1 rel=$2; shift 2
+  local path=${CACHE_ROOT#s3://} bucket key
+  bucket=${path%%/*}
+  key=${path#*/}; [[ $key == "$path" ]] && key="" || key="$key/"
+  # shellcheck disable=SC2086
+  aws ${ABC_S3_ENDPOINT:+--endpoint-url "$ABC_S3_ENDPOINT"} ${ABC_S3_ARGS:-} \
+    s3api "$sub" --bucket "$bucket" --key "${key}${rel}" "$@"
+}
+
+# cache_newest <prefix>   print the name (no extension) of the most recently used
+# object under <prefix>/, or return 1 if there is none. Used by build.sh --why.
+cache_newest() {
+  cache_enabled || return 1
+  local prefix=$1 f path bucket key
+  case $CACHE_BACKEND in
+    local)
+      f=$(ls -t "$CACHE_ROOT/$prefix"/*.tar.* 2>/dev/null | head -1)
+      [[ -n $f ]] || return 1
+      f=${f#"$CACHE_ROOT/"}; echo "${f%.tar.*}" ;;
+    s3)
+      path=${CACHE_ROOT#s3://}; bucket=${path%%/*}
+      key=${path#*/}; [[ $key == "$path" ]] && key="" || key="$key/"
+      # shellcheck disable=SC2086
+      f=$(aws ${ABC_S3_ENDPOINT:+--endpoint-url "$ABC_S3_ENDPOINT"} ${ABC_S3_ARGS:-} s3api list-objects-v2 \
+            --bucket "$bucket" --prefix "${key}${prefix}/" \
+            --query 'sort_by(Contents,&LastModified)[-1].Key' --output text 2>/dev/null)
+      [[ -n $f && $f != None ]] || return 1
+      f=${f#"$key"}; echo "${f%.tar.*}" ;;
+  esac
 }
