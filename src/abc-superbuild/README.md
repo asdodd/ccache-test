@@ -73,6 +73,9 @@ warning. For fast dev/CI builds use one architecture, e.g. `ABC_CUDA_ARCHS=86`.
 
 - A cache hit refreshes the package's timestamp (once a day at most); `ci/prune-cache.sh --days 30 [--dry-run]` deletes
   packages that haven't been used for 30 days, locally or in S3. The `prune-cache` CI job runs it on a schedule.
+- `./build.sh --doctor` checks tools, cache reachability, how git sees each component and whether each package's key is in
+  the cache; `ci/cache-report.sh --manifests` shows what's in the cache and which build setups produced it. If the hit
+  rate is poor across a team, start with `../docs/MULTI-USER.md`.
 - `./build.sh --explain` shows what goes into each key; `./build.sh --why` shows, for each miss, how the key differs
   from the closest cached build.
 - Details: `../docs/CACHING.md`. Speed-up ideas: `../docs/SPEED.md`.

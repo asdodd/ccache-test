@@ -22,7 +22,7 @@ This repo is a worked example. It is small and fake (five tiny libraries and an 
 | 10 | **Faster linking and CUDA compiles** (mold/lld, `nvcc --threads 0`, one GPU arch for dev/CI). | see `SPEED.md` |
 | 11 | **Moving the whole thing into an air-gapped network** as comment-only `.py` text files, byte-exact on the way back. | `abc-transfer.py` |
 
-Further reading in this folder: `CACHING.md` (keys, which cache to start from, what makes a key wrong, expiry) and `SPEED.md` (what else makes builds faster, and what is implemented).
+Further reading in this folder: `CACHING.md` (keys, which cache to start from, what makes a key wrong, expiry), `MULTI-USER.md` (several people and machines sharing one cache; **read this before rolling out to a team**) and `SPEED.md` (what else makes builds faster, and what is implemented).
 
 ## 2. Files to copy, and what to change in each
 
@@ -32,7 +32,7 @@ Copy these into the new superbuild, then adapt:
 |---|---|---|
 | `abc-superbuild/build.sh` | mostly | `COMPONENTS`, `DEPS` (keep **transitive**), `PACKAGED`. Everything else is generic. |
 | `abc-superbuild/ci/cache.sh` | yes | Nothing, unless the store isn't a folder or S3. |
-| `abc-superbuild/ci/prune-cache.sh` | yes | Nothing. |
+| `abc-superbuild/ci/prune-cache.sh`, `ci/cache-report.sh` | yes | Nothing. |
 | `abc-superbuild/bench.sh` | mostly | The two edit lines (a file in your code, a file in a dependency) and the component names it greps. |
 | `abc-superbuild/.gitlab-ci.yml` | adapt | Image, runner tag, cache keys, `ABC_CACHE_URL`. |
 | `abc-superbuild/ci/Dockerfile`, `runner-config.example.toml`, `iam-policy.example.json` | adapt | Base image, bucket name, endpoint. |
@@ -164,6 +164,7 @@ See `../README.md` ("Moving it into the airgapped GitLab"). `abc-transfer.py` co
 | Linking is slow after everything else got fast | ccache doesn't cache linking | `ABC_LINKER=mold`, see `SPEED.md` |
 | Submodule clone fails in CI | job token not allowed in the submodule projects; relative URLs but projects in different groups | step 9 |
 | GPU architecture error before the build starts | working as designed | step 8 |
+| Good hit rate for you, poor across the team | keys differ between machines (toolchain details, git can't read a checkout), ccache `compiler_check`, different cache prefix, missing zstd | `./build.sh --doctor`, `ci/cache-report.sh --manifests`, `MULTI-USER.md` |
 
 ## 6. What was not verified
 

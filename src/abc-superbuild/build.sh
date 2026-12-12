@@ -51,6 +51,8 @@ Options:
   --no-cache           don't use the artifact cache (ccache is still used)
   --no-push            read from the artifact cache but never upload to it
   --explain            print each component's cache key and what went into it, then exit
+  --doctor             diagnose cache misses without building: tools, cache reachability, how
+                       git sees each component, each package's key and whether it is in the cache
   --why                on a package cache miss, also show how the key differs from the
                        closest cached build of that package (env: ABC_WHY_MISS=1)
   --clean              delete _build/ and _install/ first (caches are kept)
@@ -62,6 +64,10 @@ Environment:
   ABC_S3_ENDPOINT      custom S3 endpoint URL (VPC endpoint, GovCloud, MinIO)
   ABC_S3_ARGS          extra aws CLI arguments, e.g. "--region us-gov-west-1"
   ABC_CACHE_PUSH       1 (default) upload newly built packages, 0 = read-only
+  ABC_CCACHE_PUSH      who may write the ccache snapshot (default: same as ABC_CACHE_PUSH).
+                       Snapshots are whole folders, last writer wins: let only CI write them.
+  ABC_TOOLCHAIN_ID     one label replacing the OS/compiler lines of the key (fleets of
+                       equivalent machines), e.g. ubuntu22-gcc11
   ABC_CACHE_EPOCH      bump to invalidate every cached package (default: 1)
   ABC_COMPILER_LAUNCHER ccache (default if installed), sccache or none
   CCACHE_DIR           ccache folder (default: ~/.cache/abc-superbuild/ccache; in GitLab CI: ./.ccache)
@@ -97,6 +103,7 @@ if [[ -n ${CI_PROJECT_DIR:-} ]]; then   # set by GitLab CI (and gitlab-ci-local)
 fi
 ABC_CACHE_URL=${ABC_CACHE_URL-$ABC_CACHE_HOME/artifacts}
 ABC_CACHE_PUSH=${ABC_CACHE_PUSH:-1}
+ABC_CCACHE_PUSH=${ABC_CCACHE_PUSH:-$ABC_CACHE_PUSH}   # who may write ccache snapshots (see docs/MULTI-USER.md)
 ABC_CACHE_EPOCH=${ABC_CACHE_EPOCH:-1}
 ABC_CMAKE_ARGS=${ABC_CMAKE_ARGS:-}
 ABC_CCACHE_REMOTE=${ABC_CCACHE_REMOTE:-0}
@@ -106,7 +113,7 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 BUILD_DIR="$ROOT/_build"
 INSTALL_DIR="$ROOT/_install"
 
-DEPS_ONLY=0 RUN_TESTS=0 CLEAN=0 EXPLAIN=0
+DEPS_ONLY=0 RUN_TESTS=0 CLEAN=0 EXPLAIN=0 DOCTOR=0
 TARGETS=()
 while (($#)); do
   case $1 in
@@ -118,6 +125,7 @@ while (($#)); do
     --no-cache) ABC_CACHE_URL=off ;;
     --no-push) ABC_CACHE_PUSH=0 ;;
     --explain) EXPLAIN=1 ;;
+    --doctor) DOCTOR=1 ;;
     --why) ABC_WHY_MISS=1 ;;
     --clean) CLEAN=1 ;;
     -h | --help) usage; exit 0 ;;
@@ -162,20 +170,47 @@ if command -v ninja >/dev/null 2>&1; then GEN_ARGS=(-G Ninja); else GEN_ARGS=();
 # Identity of a component's source: the git tree hash when the checkout is
 # clean (cheap and exact), otherwise a hash of every tracked + untracked file.
 declare -A KEY MANIFEST DIRTY
-source_id() {
-  local d=$1 status
-  if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    status=$(git -C "$d" status --porcelain --untracked-files=normal -- . 2>/dev/null || echo "?")
+# Identity of a component's source = the git *tree hash* of its content, however
+# we get it, so the same code gives the same key on every machine:
+#   * clean git checkout          -> HEAD's tree (cheap)
+#   * local changes               -> tree of the working files, built in a throw-away repo
+#                                    (such a package is not uploaded: DIRTY)
+#   * no .git (transferred copy), or git refuses to read it (checkout owned by
+#     another user: "dubious ownership")  -> the same tree computed from the files
+# Before this, those cases produced *different key formats* for identical code, so
+# they could never share a cache with each other or with CI.
+declare -A SRCSTATE
+tree_of_dir() { # <dir> -> git tree hash of the directory's files (honours .gitignore, not user-global ignores)
+  local d=$1 gd tree
+  gd=$(mktemp -d "${TMPDIR:-/tmp}/abc-tree.XXXXXX")
+  GIT_DIR=$gd git init -q 2>/dev/null
+  (cd "$d" && GIT_DIR=$gd GIT_WORK_TREE=$d git -c core.autocrlf=false -c core.safecrlf=false \
+     -c core.fileMode=true -c core.excludesFile=/dev/null add -A . >/dev/null 2>&1) || true
+  tree=$(GIT_DIR=$gd git write-tree 2>/dev/null)
+  rm -rf "$gd"
+  echo "$tree"
+}
+
+source_info() { # <comp>  sets _src_tree, _src_dirty and SRCSTATE[<comp>]
+  local comp=$1 d="$ROOT/$1" head_tree status
+  _src_dirty=0
+  if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+     head_tree=$(git -C "$d" rev-parse 'HEAD:./' 2>/dev/null); then
+    status=$(git -C "$d" status --porcelain --untracked-files=normal -- . 2>/dev/null) || status="?"
     if [[ -z $status ]]; then
-      echo "git-tree $(git -C "$d" rev-parse 'HEAD:./')"
-      return
+      _src_tree=$head_tree; SRCSTATE[$comp]="git, clean"; return
     fi
-    echo "dirty $( (cd "$d" && git ls-files -z -co --exclude-standard -- . | LC_ALL=C sort -z |
-      xargs -0 -r sha256sum 2>/dev/null || true) | sha256sum | cut -c1-40)"
+    _src_tree=$(tree_of_dir "$d")
+    if [[ $_src_tree != "$head_tree" ]]; then _src_dirty=1; SRCSTATE[$comp]="git, LOCAL CHANGES (not uploaded)"
+    else SRCSTATE[$comp]="git, clean (only file modes/ignore rules differ)"; fi
     return
   fi
-  echo "files $( (cd "$d" && find . -type f -not -path './.git/*' -not -path './build/*' -print0 | LC_ALL=C sort -z |
-    xargs -0 -r sha256sum) | sha256sum | cut -c1-40)"
+  _src_tree=$(tree_of_dir "$d")
+  if [[ -e $d/.git ]]; then
+    SRCSTATE[$comp]="git UNREADABLE (checkout owned by another user? see 'git config --global --add safe.directory'); tree computed from files"
+  else
+    SRCSTATE[$comp]="no .git; tree computed from files"
+  fi
 }
 
 find_nvcc() {
@@ -271,36 +306,55 @@ write_build_info() { # <comp> <prefix>  record how the package was built, inside
     echo "cuda_archs=$archs"
     echo "build_type=$BUILD_TYPE"
     echo "compiler=$("${CXX:-c++}" --version 2>/dev/null | head -1)"
+    echo "built_on=$(hostname 2>/dev/null || echo unknown)"
+    echo "built_at=$(date -u +%FT%TZ)"
   } >"$prefix/.abc-build-info"
 }
 
+# Compiler as "<family> <version>", e.g. "gcc 13.3.0" or "clang 18.1.3". The full
+# banner also carries distro patch levels and build dates, which differ between
+# machines with equivalent compilers and would split the cache for no reason.
+compiler_id() { # <command>
+  local line family
+  line=$("$1" --version 2>/dev/null | head -1) || true
+  [[ -n $line ]] || { echo "none"; return; }
+  if grep -qi clang <<<"$line"; then family=clang; else family=gcc; fi
+  echo "$family $(grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' <<<"$line" | head -1)"
+}
+
+# What goes into every package key besides the source. Keep it to things that
+# really change the output; every extra detail splits the cache between people.
+# Set ABC_TOOLCHAIN_ID (e.g. "ubuntu22-gcc11-cuda12.4") to replace the OS and
+# compiler lines with one label you control, for fleets of equivalent machines.
 toolchain_fingerprint() {
-  local nvcc os
+  local nvcc osid
   nvcc=$(find_nvcc)
-  os=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || uname -sr)
-  echo "os: $os $(uname -m)"
-  echo "cc: $("${CC:-cc}" --version 2>/dev/null | head -1)"
-  echo "cxx: $("${CXX:-c++}" --version 2>/dev/null | head -1)"
+  if [[ -n ${ABC_TOOLCHAIN_ID:-} ]]; then
+    echo "toolchain: $ABC_TOOLCHAIN_ID"
+  else
+    osid=$( (. /etc/os-release 2>/dev/null && echo "$ID $VERSION_ID") || uname -s)   # no point-release / pretty name
+    echo "os: $osid"
+    echo "arch: $(uname -m)"
+    echo "cc: $(compiler_id "${CC:-cc}")"
+    echo "cxx: $(compiler_id "${CXX:-c++}")"
+  fi
   if [[ ${ABC_CUDA,,} != off && -n $nvcc ]]; then
     echo "nvcc: $("$nvcc" --version 2>/dev/null | tail -1)"
   else
     echo "nvcc: none"
   fi
-  echo "cmake: $(cmake --version | head -1)"
-  echo "generator: ${GEN_ARGS[*]:-default}"
   echo "build_type: $BUILD_TYPE"
-  echo "abc_cuda: $ABC_CUDA"
   echo "cmake_args: $ABC_CMAKE_ARGS"
   echo "epoch: $ABC_CACHE_EPOCH"
 }
 TOOLCHAIN=$(toolchain_fingerprint)
 
 compute_key() {
-  local comp=$1 src d m dirty=0
+  local comp=$1 d m dirty=0
   [[ -n ${KEY[$comp]:-} ]] && return 0
-  src=$(source_id "$ROOT/$comp")
-  [[ $src == dirty* ]] && dirty=1
-  m="component: $comp"$'\n'"source: $src"$'\n'
+  source_info "$comp"
+  dirty=$_src_dirty
+  m="component: $comp"$'\n'"source: git-tree $_src_tree"$'\n'
   for d in ${DEPS[$comp]}; do
     compute_key "$d"
     m+="dep $d: ${KEY[$d]}"$'\n'
@@ -415,7 +469,7 @@ build_from_source() {
 # Snapshots are only restored when the compile-relevant toolchain matches, so a
 # runner never downloads a ccache folder full of entries it cannot hit.
 ccache_tool_id() {
-  { grep -E '^(os|cc|cxx|nvcc|build_type):' <<<"$TOOLCHAIN"; echo "archs: $ABC_CUDA_ARCHS"; } | sha256sum | cut -c1-10
+  { grep -E '^(toolchain|os|arch|cc|cxx|nvcc|build_type):' <<<"$TOOLCHAIN"; echo "archs: $ABC_CUDA_ARCHS"; } | sha256sum | cut -c1-10
 }
 ccache_branch() { echo "${CI_COMMIT_REF_SLUG:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo local)}"; }
 ccache_restore() {
@@ -428,7 +482,7 @@ ccache_restore() {
   fi
 }
 ccache_save() {
-  [[ $ABC_CCACHE_REMOTE == 1 && $ABC_COMPILER_LAUNCHER == ccache && $ABC_CACHE_PUSH == 1 ]] && cache_enabled || return 0
+  [[ $ABC_CCACHE_REMOTE == 1 && $ABC_COMPILER_LAUNCHER == ccache && $ABC_CCACHE_PUSH == 1 ]] && cache_enabled || return 0
   ccache --cleanup >/dev/null 2>&1 || true
   cache_store_dir "$CCACHE_DIR" "ccache/$(ccache_tool_id)/$(ccache_branch)" && log "ccache folder saved to artifact cache"
 }
@@ -460,6 +514,47 @@ for c in "${COMPONENTS[@]}"; do
   if ((DEPS_ONLY)) && [[ $PACKAGED != *" $c "* ]]; then continue; fi
   SELECTED+=("$c")
 done
+
+doctor() {
+  local c ok warn=0 st
+  echo "${B}Tools${N}"
+  for t in git cmake ninja ccache zstd aws mold ld.lld; do
+    printf '  %-8s %s\n' "$t" "$(command -v "$t" >/dev/null 2>&1 && "$t" --version 2>&1 | head -1 | cut -c1-60 || echo "-")"
+  done
+  [[ -n $(find_nvcc) ]] && echo "  nvcc     $(find_nvcc)" || echo "  nvcc     - (CUDA code builds CPU-only; packages keyed 'nvcc: none')"
+  if ! command -v zstd >/dev/null 2>&1; then
+    echo "  ${Y}!${N} no zstd here: this machine cannot read packages written by machines that have it"; warn=1
+  fi
+  echo; echo "${B}Artifact cache${N}  $(cache_describe)   push=$ABC_CACHE_PUSH ccache-push=$ABC_CCACHE_PUSH"
+  if cache_enabled; then
+    if cache_probe; then echo "  reachable; ${CACHE_PROBE_INFO}"; else echo "  ${R}NOT reachable${N}: ${CACHE_PROBE_INFO}"; warn=1; fi
+  fi
+  echo; echo "${B}Toolchain part of every key${N}"; sed 's/^/  /' <<<"$TOOLCHAIN"
+  echo "  (compare this output between a machine that hits and one that misses: any differing line splits the cache)"
+  echo; echo "${B}Packages${N}  (source state -> key -> in cache?)"
+  for c in "${SELECTED[@]}"; do
+    [[ $PACKAGED == *" $c "* ]] || continue
+    compute_key "$c"
+    if cache_enabled && cache_exists "pkg/$c/${KEY[$c]}"; then ok="${G}IN CACHE${N}"
+    elif cache_enabled; then ok="${Y}not in cache${N}"; else ok="cache off"; fi
+    printf '  %-11s %s\n              key %s  %s\n' "$c" "${SRCSTATE[$c]}" "${KEY[$c]}" "$ok"
+    [[ ${SRCSTATE[$c]} == *UNREADABLE* || ${SRCSTATE[$c]} == *LOCAL* ]] && warn=1
+  done
+  echo; echo "${B}ccache${N}"
+  if command -v ccache >/dev/null 2>&1; then
+    for k in cache_dir base_dir hash_dir compiler_check sloppiness max_size; do
+      printf '  %-15s %s\n' "$k" "$(ccache --show-config 2>/dev/null | sed -n "s/^(.*) $k = //p; s/^$k = //p" | head -1)"
+    done
+    if ! ccache --show-config 2>/dev/null | grep -q 'compiler_check = .*\(--version\|content\|string\)'; then
+      echo "  ${Y}!${N} compiler_check is the default (mtime): the same compiler installed on another machine will not share cache hits"; warn=1
+    fi
+    ccache --show-stats 2>/dev/null | sed -n '1,8p' | sed 's/^/  /'
+  fi
+  echo; if ((warn)); then echo "${Y}Some findings above need attention.${N}"; else echo "${G}Nothing suspicious found.${N}"; fi
+  echo "More: ci/cache-report.sh (what is in the cache and who built it), docs/MULTI-USER.md"
+}
+
+if ((DOCTOR)); then doctor; exit 0; fi
 
 if ((EXPLAIN)); then
   for c in "${SELECTED[@]}"; do

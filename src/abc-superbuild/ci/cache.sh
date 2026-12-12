@@ -110,6 +110,11 @@ cache_fetch_dir() {
         rm -f "$tmp" ;;
     esac
   done
+  # A miss that is really "the object exists but this machine cannot unpack it"
+  # looks identical to a normal miss and wastes hours. Say so.
+  if [[ ${CACHE_EXTS[0]} != tar.zst ]] && _cache_has "$name.tar.zst"; then
+    echo "cache: warning: $name exists as .tar.zst but zstd is not installed on this machine; install zstd" >&2
+  fi
   return 1
 }
 
@@ -183,4 +188,81 @@ cache_newest() {
       [[ -n $f && $f != None ]] || return 1
       f=${f#"$key"}; echo "${f%.tar.*}" ;;
   esac
+}
+
+# _cache_has <relpath-with-extension>   success if that exact object exists
+_cache_has() {
+  case $CACHE_BACKEND in
+    local) [[ -f "$CACHE_ROOT/$1" ]] ;;
+    s3) _cache_aws_api head-object "$1" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# cache_exists <name>   success if <name>.<any known extension> is in the cache
+cache_exists() {
+  cache_enabled || return 1
+  local e
+  for e in tar.zst tar.gz; do _cache_has "$1.$e" && return 0; done
+  return 1
+}
+
+# cache_probe   can we reach the cache? Sets CACHE_PROBE_INFO.
+cache_probe() {
+  case $CACHE_BACKEND in
+    local)
+      if [[ -d $CACHE_ROOT ]]; then
+        CACHE_PROBE_INFO="folder exists, $(find "$CACHE_ROOT/pkg" -type f 2>/dev/null | wc -l) package object(s)"
+        [[ -w $CACHE_ROOT ]] || { CACHE_PROBE_INFO+=" (NOT writable)"; }
+        return 0
+      fi
+      CACHE_PROBE_INFO="folder does not exist yet (created on first upload)"; return 0 ;;
+    s3)
+      local out path bucket key
+      path=${CACHE_ROOT#s3://}; bucket=${path%%/*}; key=${path#*/}; [[ $key == "$path" ]] && key="" || key="$key/"
+      # shellcheck disable=SC2086
+      if out=$(aws ${ABC_S3_ENDPOINT:+--endpoint-url "$ABC_S3_ENDPOINT"} ${ABC_S3_ARGS:-} s3api list-objects-v2 \
+                 --bucket "$bucket" --prefix "${key}pkg/" --max-keys 1000 --query 'length(Contents || `[]`)' --output text 2>&1); then
+        CACHE_PROBE_INFO="bucket '$bucket' readable; $out package object(s) under ${key}pkg/ (max 1000 counted)"; return 0
+      fi
+      CACHE_PROBE_INFO="$(head -c 300 <<<"$out")"; return 1 ;;
+  esac
+  CACHE_PROBE_INFO="no cache configured"; return 1
+}
+
+# cache_list <prefix>   print "<epoch> <bytes> <relpath>" for every object under <prefix>/
+cache_list() {
+  cache_enabled || return 1
+  local prefix=$1 path bucket key
+  case $CACHE_BACKEND in
+    local)
+      find "$CACHE_ROOT/$prefix" -type f -printf '%T@ %s '"$prefix"'/%P\n' 2>/dev/null | sed 's/^\([0-9]*\)\.[0-9]*/\1/' ;;
+    s3)
+      path=${CACHE_ROOT#s3://}; bucket=${path%%/*}
+      key=${path#*/}; [[ $key == "$path" ]] && key="" || key="$key/"
+      # shellcheck disable=SC2086
+      aws ${ABC_S3_ENDPOINT:+--endpoint-url "$ABC_S3_ENDPOINT"} ${ABC_S3_ARGS:-} s3api list-objects-v2 \
+        --bucket "$bucket" --prefix "${key}${prefix}/" \
+        --query 'Contents[].[LastModified,Size,Key]' --output text 2>/dev/null |
+        while read -r lm size k; do
+          [[ -n $k && $k != None ]] || continue
+          echo "$(date -d "$lm" +%s) $size ${k#"$key"}"
+        done ;;
+  esac
+}
+
+# cache_read_member <relpath-with-ext> <member>   print one file from inside a cached tarball
+cache_read_member() {
+  local rel=$1 member=$2 tmp rc=0
+  case $CACHE_BACKEND in
+    local) tmp=$CACHE_ROOT/$rel ;;
+    s3) tmp=$(mktemp "${TMPDIR:-/tmp}/abc-cache.XXXXXX")
+        _cache_aws cp "$CACHE_ROOT/$rel" "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; } ;;
+  esac
+  case $rel in
+    *.tar.zst) zstd -dcq <"$tmp" | tar -xO -f - "./$member" 2>/dev/null || rc=1 ;;
+    *.tar.gz)  tar -xzO -f "$tmp" "./$member" 2>/dev/null || rc=1 ;;
+  esac
+  [[ $CACHE_BACKEND == s3 ]] && rm -f "$tmp"
+  return $rc
 }
