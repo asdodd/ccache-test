@@ -15,7 +15,7 @@
 
 1. `component:` its name
 2. `source:` always `git-tree <hash>`: the git tree hash of the component's content. Clean checkout: HEAD's tree. Local changes, no `.git`, or a checkout git refuses to read (owned by another user): the same kind of tree hash computed from the files, so **identical content gives an identical key however it got onto the machine**. A component with local changes is never uploaded.
-3. `dep <name>:` the **key** of each dependency. Keys chain: change sub-b and sub-c's key changes too, but sub-a's does not.
+3. `key_excludes:` (only where set) paths left out of the source hash, e.g. `abc-shared`'s `config`: files that are not compiled into or installed in the package. `dep <name>:` the **key** of each dependency. Keys chain: change sub-b and sub-c's key changes too, but sub-a's does not.
 4. `cuda_archs:` (only components containing `.cu`/`.cuh`) the GPU architectures.
 5. Toolchain, kept to what changes the output: OS id and version (no point release), CPU architecture, C and C++ compiler as `<family> <version>` (e.g. `gcc 13.3.0`), `nvcc` version, build type, extra CMake args, and `ABC_CACHE_EPOCH`. Or, if `ABC_TOOLCHAIN_ID` is set, that label instead of the OS/arch/compiler lines. Anything extra in the key splits the cache between people; see `MULTI-USER.md`.
 
@@ -34,6 +34,8 @@ Several people sharing one cache: see `MULTI-USER.md` (why keys differ between m
 `<tool-id>` is a short hash of the compile-relevant toolchain (OS, compilers, nvcc, build type, CUDA architectures). Snapshots made with a different compiler or architecture list have a different id and are **never restored**, since they would only cost download time and contain no usable entries.
 
 In GitLab's own `cache:` mechanism the same idea is expressed in `.gitlab-ci.yml`: the key is `ccache-<ABC_TOOLCHAIN_TAG>-<build type>-<branch>`, falling back to the default branch's key. **Bump `ABC_TOOLCHAIN_TAG` whenever you change the build image or `ABC_CUDA_ARCHS`**, so a snapshot made with the old toolchain isn't downloaded for nothing (it would still be correct, just useless).
+
+A detached HEAD has no branch name, so it restores the default branch's snapshot and writes none (`ABC_CCACHE_SNAPSHOT=<name>` to write one). See `BRANCHES-HEADERS-CUDA.md` for who should write what.
 
 Practical consequences:
 - Run default-branch pipelines on every merge (they refresh the snapshot new branches start from).

@@ -13,10 +13,11 @@ target_compile_features(abc_shared INTERFACE cxx_std_17)
 
 include(GNUInstallDirs)
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(DIRECTORY config/ DESTINATION ${CMAKE_INSTALL_DATADIR}/abc/config)
+# config/ is deliberately NOT installed: it is excluded from this package's cache key
+# (KEY_EXCLUDE in abc-superbuild/build.sh), so consumers read configs from the checkout.
 install(FILES cmake/AbcBuildDefaults.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/abc-shared)
 
 abc_install_package(
   NAME abc-shared
   TARGETS abc_shared
-  CONFIG_EXTRA "include(\"\${CMAKE_CURRENT_LIST_DIR}/AbcBuildDefaults.cmake\")\nset(ABC_SHARED_CONFIG_DIR \"\${PACKAGE_PREFIX_DIR}/share/abc/config\")")
+  CONFIG_EXTRA "include(\"\${CMAKE_CURRENT_LIST_DIR}/AbcBuildDefaults.cmake\")")

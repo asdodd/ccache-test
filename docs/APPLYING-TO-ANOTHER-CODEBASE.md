@@ -22,7 +22,7 @@ This repo is a worked example. It is small and fake (five tiny libraries and an 
 | 10 | **Faster linking and CUDA compiles** (mold/lld, `nvcc --threads 0`, one GPU arch for dev/CI). | see `SPEED.md` |
 | 11 | **Moving the whole thing into an air-gapped network** as comment-only `.py` text files, byte-exact on the way back. | `abc-transfer.py` |
 
-Further reading in this folder: `CACHING.md` (keys, which cache to start from, what makes a key wrong, expiry), `MULTI-USER.md` (several people and machines sharing one cache; **read this before rolling out to a team**) and `SPEED.md` (what else makes builds faster, and what is implemented).
+Further reading in this folder: `CACHING.md` (keys, which cache to start from, what makes a key wrong, expiry), `MULTI-USER.md` (several people and machines sharing one cache; **read this before rolling out to a team**), `BRANCHES-HEADERS-CUDA.md` (who should write the cache, detached HEADs, shared headers, GPU architecture policy) and `SPEED.md` (what else makes builds faster, and what is implemented).
 
 ## 2. Files to copy, and what to change in each
 
@@ -92,6 +92,8 @@ PACKAGED=" ... "                 # components cached as packages; the rest build
 
 **Check:** `./build.sh --explain` prints a key and manifest per package. Change one subcontractor file: only that package's key and its dependents' keys should change.
 
+Also set `KEY_EXCLUDE` for components whose repos carry files that are not part of the built package (runtime configs, docs, tests). Anything excluded must not be installed into the package; otherwise a change there rebuilds every dependent for nothing, or (if you exclude something that *is* installed) consumers get stale data. See `BRANCHES-HEADERS-CUDA.md`.
+
 ### Step 5: ccache
 `build.sh` exports `CCACHE_BASEDIR=<checkout>`, `CCACHE_NOHASHDIR=true` and `CCACHE_CONFIGPATH=<shared>/config/ccache.conf`. Keep the build and install folders **inside** the checkout so base-dir rewriting makes paths relative.
 
@@ -120,7 +122,7 @@ S3 note: a missing *bucket* looks like a missing *object* (both 404), so a typo 
 - The architectures are part of the cache key of every component that contains `.cu`/`.cuh` files, and are recorded inside the installed package (`.abc-build-info`, and `abc_register_cuda_dep` in its Config file).
 - **Before building anything**, `build.sh` compares each CUDA component with each CUDA component it depends on and fails (exit 3) if the sets differ. Before building a component it also checks what each installed dependency recorded. `abc_enable_cuda()`/`find_package` repeat the check at CMake configure time, so a standalone build of a single repo fails early too.
 - `ABC_ALLOW_ARCH_MISMATCH=1` turns the failure into a warning when the difference is deliberate.
-- For fast development builds use a single architecture (`ABC_CUDA_ARCHS=86`): this alone often cuts CUDA compile time by 2-3x.
+- For fast development builds use a single architecture (`ABC_CUDA_ARCHS=86`): this alone often cuts CUDA compile time by 2-3x. To let such builds reuse CI's packages built for the full list, set `ABC_CUDA_ARCH_POLICY=subset` and `ABC_CUDA_ARCHS_FALLBACK="<CI list>"` (a consumer may target fewer, never more, architectures than its dependencies).
 
 ### Step 9: CI
 Mirror `.gitlab-ci.yml`: a `deps` job (`./build.sh --deps-only`), a `build` job (`./build.sh --test`), a manual `benchmark` job, a scheduled `prune-cache` job. Rules to keep:

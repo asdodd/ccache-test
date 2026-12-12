@@ -67,7 +67,8 @@ CUDA components are built for `ABC_CUDA_ARCHS` (default `75;80;86`), or for `ABC
 (for example `ABC_CUDA_ARCHS_SUB_A=80`). The list is part of the package key and is recorded inside each installed
 package. A CUDA component that depends on another CUDA component built for **different** architectures fails before
 anything is built (exit code 3); standalone CMake builds fail at configure time. `ABC_ALLOW_ARCH_MISMATCH=1` makes it a
-warning. For fast dev/CI builds use one architecture, e.g. `ABC_CUDA_ARCHS=86`.
+warning. For fast dev/CI builds use one architecture, e.g. `ABC_CUDA_ARCHS=86`; add `ABC_CUDA_ARCH_POLICY=subset
+ABC_CUDA_ARCHS_FALLBACK="75;80;86"` to reuse packages CI built for the full list. See `../docs/BRANCHES-HEADERS-CUDA.md`.
 
 ## Cache expiry and diagnostics
 

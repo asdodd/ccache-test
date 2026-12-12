@@ -13,6 +13,11 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
       when: never
+    # Only the default branch WRITES the shared ccache; every other pipeline reads it.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        CCACHE_CACHE_POLICY: pull-push
+        ABC_CCACHE_PUSH: "1"
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
@@ -38,6 +43,14 @@ variables:
   # Bump together with the build image or ABC_CUDA_ARCHS: part of the ccache cache key.
   ABC_TOOLCHAIN_TAG: cuda12-gcc13
   ABC_WHY_MISS: "1"        # on a package cache miss, log how it differs from the closest cached build
+  # ccache is written by default-branch pipelines only (see workflow:rules). Branch and merge-request
+  # pipelines start from the default branch's cache and don't write one back, so branches never
+  # overwrite each other's cache and storage doesn't grow with the number of branches.
+  CCACHE_CACHE_POLICY: pull
+  ABC_CCACHE_PUSH: "0"     # same rule when ABC_CCACHE_REMOTE=1 (snapshots kept in the artifact cache)
+  # CUDA: with "subset", a pipeline for fewer architectures can reuse packages built for the full list.
+  # ABC_CUDA_ARCH_POLICY: subset
+  # ABC_CUDA_ARCHS_FALLBACK: "75;80;86"
   ABC_CUDA: auto                                   # use "on" once the image has nvcc
   # Packages go to .abc-artifacts/ in the checkout (saved by the GitLab cache
   # below) unless ABC_CACHE_URL is set. For S3, set it here or as a CI/CD variable:
@@ -58,11 +71,13 @@ default:
 # Shared = true so every runner shares it (see ci/runner-config.example.toml).
 .caches:
   cache:
-    - key: ccache-$ABC_TOOLCHAIN_TAG-$BUILD_TYPE-$CI_COMMIT_REF_SLUG
-      fallback_keys:
-        - ccache-$ABC_TOOLCHAIN_TAG-$BUILD_TYPE-$CI_DEFAULT_BRANCH   # new branches start from the default branch's cache
+    - key: ccache-$ABC_TOOLCHAIN_TAG-$BUILD_TYPE      # ONE key for all branches: main writes, others read
       paths: [.ccache/]
+      policy: $CCACHE_CACHE_POLICY
       when: always
+    # Packages kept in GitLab's cache: a whole-folder tarball, so two pipelines running at once can
+    # overwrite each other's additions. Fine for trying things out on one runner. For a team, set
+    # ABC_CACHE_URL=s3://... (one object per package, no overwrites) and delete this entry.
     - key: abc-artifacts-$BUILD_TYPE
       paths: [.abc-artifacts/]
       when: always

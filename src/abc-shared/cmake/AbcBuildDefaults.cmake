@@ -95,7 +95,9 @@ set_property(CACHE ABC_CUDA PROPERTY STRINGS auto on off)
 # (abc_register_cuda_dep, called from each package's generated Config file).
 # A consumer that builds CUDA code for a different set fails right away, at
 # configure time, instead of producing a binary that lacks device code for some
-# GPUs. ABC_ALLOW_ARCH_MISMATCH=1 (variable or environment) downgrades to a warning.
+# GPUs. ABC_CUDA_ARCH_POLICY=subset (variable or environment) also accepts a consumer
+# whose architectures are a subset of the dependency's. ABC_ALLOW_ARCH_MISMATCH=1
+# downgrades a mismatch to a warning.
 function(abc_verify_cuda_deps)
   if(NOT ABC_HAS_CUDA OR NOT CMAKE_CUDA_ARCHITECTURES)
     return()
@@ -115,7 +117,17 @@ function(abc_verify_cuda_deps)
     set(_pkg "${CMAKE_MATCH_1}")
     string(REPLACE "," ";" _theirs "${CMAKE_MATCH_2}")
     list(SORT _theirs COMPARE NATURAL)
-    if(NOT _mine STREQUAL _theirs)
+    set(_ok FALSE)
+    if(_mine STREQUAL _theirs)
+      set(_ok TRUE)
+    elseif("$ENV{ABC_CUDA_ARCH_POLICY}" STREQUAL "subset" OR ABC_CUDA_ARCH_POLICY STREQUAL "subset")
+      set(_missing ${_mine})
+      list(REMOVE_ITEM _missing ${_theirs})     # architectures we target that the dependency lacks
+      if(NOT _missing)
+        set(_ok TRUE)
+      endif()
+    endif()
+    if(NOT _ok)
       string(REPLACE ";" ", sm_" _m "${_mine}")
       string(REPLACE ";" ", sm_" _t "${_theirs}")
       set(_msg "abc: CUDA architecture mismatch: this project builds for sm_${_m} but dependency ${_pkg} was built for sm_${_t}. Build them for the same architectures (-DCMAKE_CUDA_ARCHITECTURES=...), or set ABC_ALLOW_ARCH_MISMATCH=1 if intentional.")
