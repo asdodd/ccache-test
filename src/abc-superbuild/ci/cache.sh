@@ -12,9 +12,17 @@
 # Credentials come from the normal aws CLI chain (EC2 instance role, env vars, profile).
 #
 # Objects are tarballs: <name>.tar.zst (zstd) or <name>.tar.gz when zstd is missing.
+#
+# Two tiers (packages only; ccache snapshots are remote-only):
+#   L1  local folder on this machine, ideally NVMe   ABC_LOCAL_CACHE=auto|/path|off
+#   remote  ABC_CACHE_URL above (S3 or shared folder)
+# Reads go L1 -> remote; a remote hit is copied into L1, so every package is
+# downloaded at most once per machine and later builds never touch the network.
+# Writes always go to L1; they go to the remote only when the caller asks for it.
 
 cache_init() {
   local url=${ABC_CACHE_URL:-off}
+  L1_ROOT=
   case $url in
     off | none)
       CACHE_BACKEND=off; CACHE_ROOT="" ;;
@@ -34,12 +42,96 @@ cache_init() {
   else
     CACHE_EXTS=(tar.gz)
   fi
+  cache_resolve_l1
 }
 
+# cache_enabled = the remote tier is configured. cache_any = remote or L1.
 cache_enabled() { [[ $CACHE_BACKEND != off ]]; }
+cache_has_l1() { [[ -n ${L1_ROOT:-} ]]; }
+cache_any() { cache_enabled || cache_has_l1; }
 
 cache_describe() {
-  if cache_enabled; then echo "$CACHE_BACKEND $CACHE_ROOT"; else echo "off"; fi
+  local r="off"
+  cache_enabled && r="$CACHE_BACKEND $CACHE_ROOT"
+  if cache_has_l1; then echo "$r (local tier: $L1_ROOT)"; else echo "$r"; fi
+}
+
+# ---- L1: local tier --------------------------------------------------------
+# _l1_pick_nvme   stdin: "<mountpoint> <device>" lines (as in /proc/mounts, columns swapped).
+# Prints the best NVMe mount point: not a system mount, writable, with at least
+# ABC_LOCAL_CACHE_MIN_FREE_GB free (default 30). AWS instance-store disks win over
+# EBS-backed NVMe (they are local and fast); then the most free space.
+_l1_pick_nvme() {
+  local min_kb=$(( ${ABC_LOCAL_CACHE_MIN_FREE_GB:-30} * 1024 * 1024 ))
+  local mp dev free blk score best="" bestscore=-1
+  while read -r mp dev; do
+    [[ $dev == /dev/nvme* ]] || continue
+    case $mp in
+      / | /boot | /boot/* | /efi | /efi/* | /usr | /usr/* | /etc | /etc/* | /var | /var/* | /home | /home/* | /opt | /opt/* | /snap/* | /nix/store) continue ;;
+    esac
+    [[ -d $mp && -w $mp ]] || continue
+    free=$(df -Pk "$mp" 2>/dev/null | awk 'NR==2{print $4}')
+    [[ -n $free ]] && (( free >= min_kb )) || continue
+    score=$free
+    blk=$(basename "$dev"); blk=${blk%%p[0-9]*}   # nvme1n1p1 -> nvme1n1
+    if grep -qi 'instance storage' "/sys/block/$blk/device/model" 2>/dev/null; then score=$(( score + 1000000000000 )); fi
+    if (( score > bestscore )); then best=$mp; bestscore=$score; fi
+  done
+  [[ -n $best ]] && echo "$best"
+}
+
+# Sets L1_ROOT from ABC_LOCAL_CACHE: off | auto (default) | a folder.
+# auto = a folder on a local NVMe disk if there is a suitable one, else ~/.cache/abc-superbuild/artifacts.
+# NVMe folders are per user (<mount>/abc-superbuild-cache/<user>) so users can't plant packages for each other.
+cache_resolve_l1() {
+  local v=${ABC_LOCAL_CACHE:-auto} mp
+  case $v in
+    off | none) L1_ROOT="" ;;
+    auto)
+      mp=$(awk '{print $2, $1}' "${ABC_MOUNTS_FILE:-/proc/mounts}" 2>/dev/null | _l1_pick_nvme || true)
+      if [[ -n $mp ]]; then L1_ROOT="$mp/abc-superbuild-cache/$(id -un 2>/dev/null || echo user)"
+      else L1_ROOT="${ABC_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/abc-superbuild}/artifacts"; fi ;;
+    *) L1_ROOT=${v%/} ;;
+  esac
+  # The remote is already a folder on this machine: no point in a second copy of it.
+  if [[ $CACHE_BACKEND == local && -n $L1_ROOT && $(readlink -f "$CACHE_ROOT" 2>/dev/null) == "$(readlink -f "$L1_ROOT" 2>/dev/null)" ]]; then
+    L1_ROOT=""
+  fi
+}
+
+# Only packages live in L1; ccache snapshots are big, change often and stay remote.
+_l1_applies() { cache_has_l1 && [[ $1 == pkg/* ]]; }
+
+# _l1_put <tarball> <name> <ext>   copy a tarball into L1 atomically (best-effort: a full disk just means no L1 copy)
+_l1_put() {
+  local dest="$L1_ROOT/$2.$3"
+  mkdir -p "$(dirname "$dest")" 2>/dev/null &&
+    cp "$1" "$dest.partial.$$" 2>/dev/null &&
+    mv -f "$dest.partial.$$" "$dest" 2>/dev/null || { rm -f "$dest.partial.$$" 2>/dev/null; return 1; }
+}
+
+# cache_trim_l1   keep L1 under ABC_LOCAL_CACHE_MAX_GB (default 20) by deleting least recently used packages.
+# Hits touch the file, so "oldest mtime" = "least recently used".
+cache_trim_l1() {
+  cache_has_l1 && [[ -d $L1_ROOT/pkg ]] || return 0
+  local max=$(( ${ABC_LOCAL_CACHE_MAX_GB:-20} * 1024 * 1024 * 1024 )) total=0 size mt f
+  total=$(find "$L1_ROOT/pkg" -type f -name '*.tar.*' -printf '%s\n' | awk '{s+=$1} END{print s+0}')
+  (( total > max )) || return 0
+  while read -r mt size f; do
+    (( total > max )) || break
+    rm -f "$f" && total=$(( total - size ))
+  done < <(find "$L1_ROOT/pkg" -type f -name '*.tar.*' -printf '%T@ %s %p\n' | sort -n)
+  return 0
+}
+
+cache_l1_info() { # one line for --doctor
+  cache_has_l1 || { echo "off"; return; }
+  local n sz free dev
+  n=$(find "$L1_ROOT/pkg" -type f -name '*.tar.*' 2>/dev/null | wc -l)
+  sz=$(du -sh "$L1_ROOT" 2>/dev/null | cut -f1)
+  free=$(df -Ph "$(dirname "$L1_ROOT")" 2>/dev/null | awk 'NR==2{print $4}')
+  [[ -d $L1_ROOT ]] && dev=$(df -P "$L1_ROOT" 2>/dev/null | awk 'NR==2{print $1}') || dev=$(df -P "$HOME" 2>/dev/null | awk 'NR==2{print $1}')
+  echo "$L1_ROOT  ($n package(s), ${sz:-0}, ${free:-?} free, device ${dev:-?}$([[ $dev == /dev/nvme* ]] && echo ' = NVMe'))"
 }
 
 _cache_aws() {
@@ -62,13 +154,19 @@ _cache_unpack() { # <ext> <dir>  <- tarball on stdin
   esac
 }
 
-# cache_store_dir <dir> <name>   pack <dir> and upload as <name>.<ext>
+# cache_store_dir <dir> <name> [--local-only]
+# Pack <dir> once, store it in L1 (packages), and upload it to the remote unless
+# --local-only. Returns 0 if the tier(s) it was asked to write succeeded.
 cache_store_dir() {
-  cache_enabled || return 1
-  local dir=$1 name=$2 ext=${CACHE_EXTS[0]} tmp rc=0
+  local dir=$1 name=$2 mode=${3:-} ext=${CACHE_EXTS[0]} tmp rc=0 want_remote=1 did=0
+  [[ $mode == --local-only ]] && want_remote=0
+  ((want_remote)) && ! cache_enabled && want_remote=0
+  local want_l1=0; _l1_applies "$name" && want_l1=1
+  ((want_remote || want_l1)) || return 1
   tmp=$(mktemp "${TMPDIR:-/tmp}/abc-cache.XXXXXX")
   _cache_pack "$dir" "$ext" >"$tmp" || rc=$?
-  if ((rc == 0)); then
+  if ((rc == 0 && want_l1)); then _l1_put "$tmp" "$name" "$ext" && did=1 || { ((want_remote)) || rc=1; }; fi
+  if ((rc == 0 && want_remote)); then
     case $CACHE_BACKEND in
       local)
         local dest="$CACHE_ROOT/$name.$ext"
@@ -84,24 +182,35 @@ cache_store_dir() {
   return $rc
 }
 
-# cache_fetch_dir <name> <dir>   download <name>.<ext> and unpack into <dir>.
-# Returns 1 on a cache miss. On a hit, refreshes the object's last-modified
-# time (at most once a day) so that "prune by age" means "prune by last use",
-# not "prune by creation" — a package used every day never expires.
+# cache_fetch_dir <name> <dir>   unpack <name>.<ext> into <dir>: from L1 if it is there
+# (no network at all), else from the remote, keeping a copy in L1 for next time.
+# Returns 1 on a miss. A remote hit refreshes the object's last-modified time (at
+# most once a day, writers only) so that "prune by age" means "prune by last use".
 cache_fetch_dir() {
+  local name=$1 dir=$2 ext tmp err f
+  if _l1_applies "$name"; then
+    for ext in "${CACHE_EXTS[@]}"; do
+      f="$L1_ROOT/$name.$ext"
+      [[ -f $f ]] || continue
+      if _cache_unpack "$ext" "$dir" <"$f"; then touch "$f" 2>/dev/null || true; return 0; fi
+      echo "cache: warning: local copy $f is damaged; removing it" >&2
+      rm -rf "$dir"; rm -f "$f"
+    done
+  fi
   cache_enabled || return 1
-  local name=$1 dir=$2 ext tmp err
   for ext in "${CACHE_EXTS[@]}"; do
     case $CACHE_BACKEND in
       local)
         [[ -f "$CACHE_ROOT/$name.$ext" ]] || continue
         if _cache_unpack "$ext" "$dir" <"$CACHE_ROOT/$name.$ext"; then
+          _l1_adopt "$CACHE_ROOT/$name.$ext" "$name" "$ext"
           cache_touch "$name.$ext"; return 0
         fi ;;
       s3)
         tmp=$(mktemp "${TMPDIR:-/tmp}/abc-cache.XXXXXX")
         if err=$(_cache_aws cp "$CACHE_ROOT/$name.$ext" "$tmp" 2>&1); then
           if _cache_unpack "$ext" "$dir" <"$tmp"; then
+            _l1_adopt "$tmp" "$name" "$ext"
             rm -f "$tmp"; cache_touch "$name.$ext"; return 0
           fi
         elif [[ $err != *"404"* && $err != *"Not Found"* ]]; then
@@ -116,6 +225,11 @@ cache_fetch_dir() {
     echo "cache: warning: $name exists as .tar.zst but zstd is not installed on this machine; install zstd" >&2
   fi
   return 1
+}
+
+# Keep a copy of a package we just downloaded. Skipped for diagnostic reads (ABC_CACHE_NO_REFRESH=1).
+_l1_adopt() { # <tarball> <name> <ext>
+  _l1_applies "$2" && [[ ${ABC_CACHE_NO_REFRESH:-0} != 1 ]] && _l1_put "$1" "$2" "$3" || true
 }
 
 # How long before a used object's timestamp is refreshed again (seconds).
@@ -143,6 +257,7 @@ _cache_age() { # <relpath> -> seconds since last modified, or empty if unknown
 # if it hasn't been refreshed within ABC_CACHE_REFRESH_AFTER seconds.
 cache_touch() {
   [[ ${ABC_CACHE_NO_REFRESH:-0} == 1 ]] && return 0
+  [[ ${ABC_CACHE_PUSH:-0} == 1 ]] || return 0   # read-only users can't (and shouldn't) write to the remote
   cache_enabled || return 0
   local rel=$1 age
   age=$(_cache_age "$rel")
@@ -201,8 +316,11 @@ _cache_has() {
 
 # cache_exists <name>   success if <name>.<any known extension> is in the cache
 cache_exists() {
-  cache_enabled || return 1
   local e
+  if _l1_applies "$1"; then
+    for e in tar.zst tar.gz; do [[ -f "$L1_ROOT/$1.$e" ]] && return 0; done
+  fi
+  cache_enabled || return 1
   for e in tar.zst tar.gz; do _cache_has "$1.$e" && return 0; done
   return 1
 }

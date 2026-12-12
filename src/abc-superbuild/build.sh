@@ -57,7 +57,8 @@ Options:
   --build-type TYPE    CMake build type (default: Release, env BUILD_TYPE)
   -j N                 parallel jobs (default: number of CPUs)
   --no-cache           don't use the artifact cache (ccache is still used)
-  --no-push            read from the artifact cache but never upload to it
+  --push               upload newly built, clean packages to the remote cache (CI only: see below)
+  --no-push            never upload (this is already the default outside CI)
   --explain            print each component's cache key and what went into it, then exit
   --doctor             diagnose cache misses without building: tools, cache reachability, how
                        git sees each component, each package's key and whether it is in the cache
@@ -67,12 +68,23 @@ Options:
   -h, --help           this help
 
 Environment:
-  ABC_CACHE_URL        artifact cache: a folder, file:///folder or s3://bucket/prefix, or "off"
-                       (default: ~/.cache/abc-superbuild/artifacts; in GitLab CI: ./.abc-artifacts)
+  ABC_CACHE_URL        remote artifact cache: a folder, file:///folder or s3://bucket/prefix, or "off"
+                       (default: off; in GitLab CI: ./.abc-artifacts)
+  ABC_LOCAL_CACHE      local tier (L1) for packages: auto (default), a folder, or off. auto = a folder
+                       on a local NVMe disk if one is mounted (instance-store first), else
+                       ~/.cache/abc-superbuild/artifacts. A package found there is used with no
+                       network access; one downloaded from the remote is kept there. Off in CI.
+  ABC_LOCAL_CACHE_MAX_GB  trim L1 to this size, least recently used first (default 20)
+  ABC_LOCAL_CACHE_MIN_FREE_GB  an NVMe mount needs this much free space to be picked (default 30)
   ABC_S3_ENDPOINT      custom S3 endpoint URL (VPC endpoint, GovCloud, MinIO)
   ABC_S3_ARGS          extra aws CLI arguments, e.g. "--region us-gov-west-1"
-  ABC_CACHE_PUSH       1 (default) upload newly built packages, 0 = read-only
+  ABC_CACHE_PUSH       0 (default) never upload to the remote; 1 = upload newly built clean packages.
+                       Set to 1 only in trusted CI (develop/nightly): the key does not cover build.sh
+                       or the toolchain scripts, so a developer-built package must never be shared.
+                       Packages are always stored in the local tier (L1), whatever this says.
   ABC_CCACHE_PUSH      who may write the ccache snapshot (default: same as ABC_CACHE_PUSH).
+  ABC_DEFAULT_BRANCH   branch whose ccache snapshot is restored when yours has none (default: CI_DEFAULT_BRANCH,
+                       else main; set it to develop in CI)
                        Snapshots are whole folders, last writer wins: let only CI write them.
   ABC_TOOLCHAIN_ID     one label replacing the OS/compiler lines of the key (fleets of
                        equivalent machines), e.g. ubuntu22-gcc11
@@ -115,9 +127,11 @@ if [[ -n ${CI_PROJECT_DIR:-} ]]; then   # set by GitLab CI (and gitlab-ci-local)
   # Setting ABC_CACHE_URL=s3://... moves the packages to S3 instead.
   export CCACHE_DIR=${CCACHE_DIR:-$ROOT/.ccache}
   ABC_CACHE_URL=${ABC_CACHE_URL:-$ROOT/.abc-artifacts}
+  ABC_LOCAL_CACHE=${ABC_LOCAL_CACHE:-off}   # CI runners may opt in (e.g. an NVMe path on a long-lived runner)
 fi
-ABC_CACHE_URL=${ABC_CACHE_URL-$ABC_CACHE_HOME/artifacts}
-ABC_CACHE_PUSH=${ABC_CACHE_PUSH:-1}
+ABC_CACHE_URL=${ABC_CACHE_URL-off}
+export ABC_CACHE_HOME
+ABC_CACHE_PUSH=${ABC_CACHE_PUSH:-0}   # developers read; only trusted CI writes (docs/MULTI-USER.md)
 ABC_CCACHE_PUSH=${ABC_CCACHE_PUSH:-$ABC_CACHE_PUSH}   # who may write ccache snapshots (see docs/MULTI-USER.md)
 ABC_CACHE_EPOCH=${ABC_CACHE_EPOCH:-1}
 ABC_CMAKE_ARGS=${ABC_CMAKE_ARGS:-}
@@ -137,7 +151,8 @@ while (($#)); do
     --build-type) BUILD_TYPE=$2; shift ;;
     -j) JOBS=$2; shift ;;
     -j*) JOBS=${1#-j} ;;
-    --no-cache) ABC_CACHE_URL=off ;;
+    --no-cache) ABC_CACHE_URL=off; ABC_LOCAL_CACHE=off ;;
+    --push) ABC_CACHE_PUSH=1 ;;
     --no-push) ABC_CACHE_PUSH=0 ;;
     --explain) EXPLAIN=1 ;;
     --doctor) DOCTOR=1 ;;
@@ -489,12 +504,15 @@ build_package() {
   printf '%s\n' "${MANIFEST[$comp]}" >"$prefix/.abc-manifest"
   write_build_info "$comp" "$prefix"
 
+  # Always keep a copy in the local tier (so the next build on this machine is a hit);
+  # upload only clean builds, and only when this run is allowed to write the remote.
   local result="built"
-  if [[ ${DIRTY[$comp]} == 1 ]]; then
-    result="built (local changes, not uploaded)"
-  elif [[ $ABC_CACHE_PUSH == 1 ]] && cache_enabled; then
-    if cache_store_dir "$prefix" "pkg/$comp/$key"; then result="built + uploaded"; else result="built (upload failed)"; fi
-  fi
+  if [[ ${DIRTY[$comp]} == 1 || $ABC_CACHE_PUSH != 1 ]] || ! cache_enabled; then
+    local why="not uploaded"; [[ ${DIRTY[$comp]} == 1 ]] && why="local changes, not uploaded"
+    if cache_has_l1 && cache_store_dir "$prefix" "pkg/$comp/$key" --local-only; then result="built (stored locally; $why)"
+    elif [[ ${DIRTY[$comp]} == 1 ]]; then result="built (local changes, not uploaded)"; fi
+  elif cache_store_dir "$prefix" "pkg/$comp/$key"; then result="built + uploaded"
+  else result="built (upload failed)"; fi
   echo "$key" >"$prefix/.abc-key"
   RESULT[$comp]=$result; SECS[$comp]=$(elapsed "$start")
   log "$comp ${C}$result${N} in ${SECS[$comp]}s"
@@ -535,7 +553,7 @@ ccache_branch() {
 }
 ccache_restore() {
   [[ $ABC_CCACHE_REMOTE == 1 && $ABC_COMPILER_LAUNCHER == ccache ]] && cache_enabled || return 0
-  local branch default=${CI_DEFAULT_BRANCH:-main}
+  local branch default=${ABC_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-main}}
   branch=$(ccache_branch)
   if { [[ -n $branch ]] && cache_fetch_dir "ccache/$(ccache_tool_id)/$branch" "$CCACHE_DIR"; } ||
      cache_fetch_dir "ccache/$(ccache_tool_id)/$default" "$CCACHE_DIR"; then
@@ -582,7 +600,7 @@ done
 # cached for the requested architectures but IS cached for the fallback list (CI's full set)
 # is used as is. Resolved in build order, so dependents' keys follow.
 resolve_cuda_providers() {
-  [[ $ABC_CUDA_ARCH_POLICY == subset && -n $ABC_CUDA_ARCHS_FALLBACK ]] && cuda_active && cache_enabled || return 0
+  [[ $ABC_CUDA_ARCH_POLICY == subset && -n $ABC_CUDA_ARCHS_FALLBACK ]] && cuda_active && cache_any || return 0
   local c fb
   fb=$(norm_archs "$ABC_CUDA_ARCHS_FALLBACK")
   for c in "${SELECTED[@]}"; do
@@ -611,6 +629,8 @@ doctor() {
     echo "  ${Y}!${N} no zstd here: this machine cannot read packages written by machines that have it"; warn=1
   fi
   echo; echo "${B}Artifact cache${N}  $(cache_describe)   push=$ABC_CACHE_PUSH ccache-push=$ABC_CCACHE_PUSH"
+  echo "  local tier (L1): $(cache_l1_info)"
+  [[ $ABC_CACHE_PUSH == 1 && -z ${CI_PROJECT_DIR:-} ]] && echo "  ${Y}!${N} push=1 outside CI: packages built here will be shared with everyone (see docs/MULTI-USER.md)"
   if cache_enabled; then
     if cache_probe; then echo "  reachable; ${CACHE_PROBE_INFO}"; else echo "  ${R}NOT reachable${N}: ${CACHE_PROBE_INFO}"; warn=1; fi
   fi
@@ -620,8 +640,8 @@ doctor() {
   for c in "${SELECTED[@]}"; do
     [[ $PACKAGED == *" $c "* ]] || continue
     compute_key "$c"
-    if cache_enabled && cache_exists "pkg/$c/${KEY[$c]}"; then ok="${G}IN CACHE${N}"
-    elif cache_enabled; then ok="${Y}not in cache${N}"; else ok="cache off"; fi
+    if cache_any && cache_exists "pkg/$c/${KEY[$c]}"; then ok="${G}IN CACHE${N}"
+    elif cache_any; then ok="${Y}not in cache${N}"; else ok="cache off"; fi
     printf '  %-11s %s\n              key %s  %s\n' "$c" "${SRCSTATE[$c]}" "${KEY[$c]}" "$ok"
     [[ ${SRCSTATE[$c]} == *UNREADABLE* || ${SRCSTATE[$c]} == *LOCAL* ]] && warn=1
   done
@@ -666,6 +686,7 @@ for c in "${SELECTED[@]}"; do
 done
 
 ccache_save
+cache_trim_l1
 TOTAL=$(elapsed "$TOTAL_START")
 
 # ---------------------------------------------------------------------------

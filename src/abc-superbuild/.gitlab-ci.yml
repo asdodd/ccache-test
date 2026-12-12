@@ -13,15 +13,20 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
       when: never
-    # Only the default branch WRITES the shared ccache; every other pipeline reads it.
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # The ONLY pipelines allowed to write the shared caches: the nightly schedule (or a manual
+    # "Run pipeline" with NIGHTLY=1) on the write branch. Everything else is read-only, including
+    # merge requests, feature branches and ordinary pushes to the write branch itself.
+    # Why: a package's key covers the sources and toolchain settings but not build.sh, so anything
+    # written by an unreviewed branch could poison every later build. Only reviewed code runs here.
+    - if: $NIGHTLY == "1" && $CI_COMMIT_BRANCH == $ABC_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")
       variables:
         CCACHE_CACHE_POLICY: pull-push
         ABC_CCACHE_PUSH: "1"
+        ABC_CACHE_PUSH: "1"
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
-stages: [deps, build, benchmark]
+stages: [deps, build, populate, benchmark]
 
 variables:
   # Build image from your internal registry (see ci/Dockerfile).
@@ -37,6 +42,10 @@ variables:
   GIT_CLONE_PATH: $CI_BUILDS_DIR/abc/abc-superbuild
 
   BUILD_TYPE: Release
+  # Branch whose nightly pipeline fills the shared caches; also the ccache snapshot that
+  # other branches and detached checkouts start from.
+  ABC_DEFAULT_BRANCH: develop
+  ARCH_TAG: full           # which ci/arch-profiles.conf entry ABC_CUDA_ARCHS below corresponds to
   # GPU architectures for CUDA code (see docs/SPEED.md). Use one value, e.g. "86",
   # for fast dev/CI pipelines; keep the full list for release builds.
   ABC_CUDA_ARCHS: "75;80;86"
@@ -48,6 +57,7 @@ variables:
   # overwrite each other's cache and storage doesn't grow with the number of branches.
   CCACHE_CACHE_POLICY: pull
   ABC_CCACHE_PUSH: "0"     # same rule when ABC_CCACHE_REMOTE=1 (snapshots kept in the artifact cache)
+  ABC_CACHE_PUSH: "0"      # packages: read-only unless the nightly rule above turns it on
   # CUDA: with "subset", a pipeline for fewer architectures can reuse packages built for the full list.
   # ABC_CUDA_ARCH_POLICY: subset
   # ABC_CUDA_ARCHS_FALLBACK: "75;80;86"
@@ -71,7 +81,7 @@ default:
 # Shared = true so every runner shares it (see ci/runner-config.example.toml).
 .caches:
   cache:
-    - key: ccache-$ABC_TOOLCHAIN_TAG-$BUILD_TYPE      # ONE key for all branches: main writes, others read
+    - key: ccache-$ABC_TOOLCHAIN_TAG-$BUILD_TYPE-$ARCH_TAG   # ONE key for all branches: nightly writes, others read
       paths: [.ccache/]
       policy: $CCACHE_CACHE_POLICY
       when: always
@@ -87,6 +97,10 @@ default:
 deps:
   stage: deps
   extends: .caches
+  rules:
+    - if: $NIGHTLY == "1"
+      when: never
+    - when: on_success
   script:
     - ./build.sh --deps-only
   artifacts:
@@ -101,6 +115,10 @@ build:
   stage: build
   extends: .caches
   needs: [deps]
+  rules:
+    - if: $NIGHTLY == "1"
+      when: never
+    - when: on_success
   script:
     - ./build.sh --test
   artifacts:
@@ -112,6 +130,29 @@ build:
     reports:
       junit: _build/abc-apps/ctest-junit.xml
       metrics: _build/metrics.txt
+
+# Nightly cache population (schedule on $ABC_DEFAULT_BRANCH with NIGHTLY=1; see docs/CACHING.md).
+# One job per build type and GPU-architecture profile. Builds every dependency package and uploads it,
+# then builds and tests the app so the ccache snapshot is current. Developers never upload: they
+# download what this job produced (to their NVMe) and build only what is not here yet.
+populate:
+  stage: populate
+  extends: .caches
+  needs: []
+  rules:
+    - if: $NIGHTLY == "1"
+  parallel:
+    matrix:
+      - BUILD_TYPE: [Release, Debug]
+        ARCH_TAG: [full, sm86]
+  script:
+    - export ABC_CUDA_ARCHS="$(ci/arch-profile.sh "$ARCH_TAG")"
+    - ./build.sh --deps-only
+    - ./build.sh --test
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths: [_build/build-report.txt]
 
 # Deletes cached packages not used in 30 days (see ci/prune-cache.sh).
 # Add a pipeline schedule in GitLab (CI/CD > Schedules) with PRUNE_CACHE=1,

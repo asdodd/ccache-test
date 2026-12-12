@@ -15,7 +15,7 @@ After the two cache layers (packages + ccache) are working, these are the remain
 | 9 | **Find the expensive headers**: build with Clang `-ftime-trace` and run ClangBuildAnalyzer. Then forward-declare, split heavy headers, or use precompiled headers (the ccache config already allows PCH). | Not implemented | do this on the real code base; the example code is too small to tell |
 | 10 | **Less debug info in CI**: `-g1` or `-gsplit-dwarf` instead of `-g`. | Not implemented | smaller objects, caches and links; keep full debug info for the builds you debug |
 | 11 | **Don't build when nothing relevant changed**: `rules: changes:` on docs-only commits. | Not implemented | careful with submodules: a pointer change is a change in the superbuild |
-| 12 | **Hardware**: compute-optimised EC2 instances, NVMe local disk for the ccache folder, a Docker volume for the cache (`volumes = ["/var/cache/abc:/cache"]`, then `CCACHE_DIR=/cache/ccache`, `ABC_CACHE_URL=/cache/artifacts`). | Documented only | |
+| 12 | **Hardware**: compute-optimised EC2 instances, NVMe local disk for the ccache folder and the package tier (`ABC_LOCAL_CACHE=auto` finds it; see `ROLES-AND-LOCAL-TIER.md`), a Docker volume for the cache (`volumes = ["/var/cache/abc:/cache"]`, then `CCACHE_DIR=/cache/ccache`, `ABC_CACHE_URL=/cache/artifacts`). | Documented only | |
 | 13 | **Distributed compiles** (`sccache-dist`, `icecream`) | Not implemented | only worth it if cold builds still hurt after everything above |
 | 14 | **Unity/jumbo builds** | Not implemented | trades cache granularity for fewer compiler startups: usually *worse* with ccache |
 

@@ -85,7 +85,7 @@ ABC_CUDA_ARCHS_FALLBACK="75;80;86"` to reuse packages CI built for the full list
 
 | `ABC_CACHE_URL`                       | Where packages go                                    |
 |---------------------------------------|------------------------------------------------------|
-| *(unset)*                             | `~/.cache/abc-superbuild/artifacts`                  |
+| *(unset)*                             | no remote; packages live only in the local tier (`ABC_LOCAL_CACHE`: NVMe if found, else `~/.cache/abc-superbuild/artifacts`) |
 | `/mnt/shared/abc-cache`               | a local or shared folder (NFS and EFS work)          |
 | `s3://yourco-ci-cache/abc-superbuild` | AWS S3 through the `aws` CLI (EC2 instance role, env vars or profile) |
 | `off`                                 | no artifact cache                                    |

@@ -24,6 +24,7 @@ if [[ ${ABC_BENCH_KEEP:-0} != 1 ]]; then trap 'rm -rf "$WORK"' EXIT; fi
 export ABC_CACHE_URL=${ABC_BENCH_CACHE_URL:-$WORK/artifacts}
 export CCACHE_DIR="$WORK/ccache"
 export ABC_CACHE_PUSH=1
+export ABC_LOCAL_CACHE=${ABC_BENCH_LOCAL_CACHE:-off}   # never touch the real local cache
 unset CCACHE_BASEDIR   # each copy sets its own
 
 now() { date +%s.%N; }

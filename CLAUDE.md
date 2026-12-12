@@ -2,7 +2,7 @@
 
 A worked example of fast, cached multi-repo C++/CUDA builds (CMake, git submodules, ccache, S3-style artifact cache, GitLab CI). It is also the **reference to copy from** when applying the same approach to another code base.
 
-If you were asked to apply this to another code base, start with `docs/APPLYING-TO-ANOTHER-CODEBASE.md`. Then `docs/CACHING.md` (keys, expiry), `docs/MULTI-USER.md` (teams sharing a cache; diagnosing poor hit rates), `docs/BRANCHES-HEADERS-CUDA.md` (branches, shared headers, GPU architectures) and `docs/SPEED.md`.
+If you were asked to apply this to another code base, start with `docs/APPLYING-TO-ANOTHER-CODEBASE.md`. Then `docs/CACHING.md` (keys, expiry), `docs/MULTI-USER.md` (teams sharing a cache; diagnosing poor hit rates), `docs/ROLES-AND-LOCAL-TIER.md` (CI-only writes, nightly populate, NVMe local tier), `docs/BRANCHES-HEADERS-CUDA.md` (branches, shared headers, GPU architectures) and `docs/SPEED.md`.
 
 ## Layout
 - `src/abc-superbuild/`: `build.sh` (the whole mechanism), `ci/cache.sh` (local/S3 backend), `ci/prune-cache.sh`, `bench.sh`, `.gitlab-ci.yml`

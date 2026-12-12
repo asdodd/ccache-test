@@ -8,7 +8,7 @@ Symptom this page is for: *"it works great for me, but across the team (or betwe
 
 | Thing | Behaviour with many users |
 |---|---|
-| **Packages** (`pkg/<component>/<key>`) | Content-addressed. Anyone may write; two people building the same thing write the same key (a harmless overwrite). Readers see a whole old or whole new object (S3 PUT is atomic), so **no locking is needed**. |
+| **Packages** (`pkg/<component>/<key>`) | Content-addressed. Only trusted CI writes (see `ROLES-AND-LOCAL-TIER.md`); developers read and keep a local copy. Two writers of the same key would overwrite harmlessly. Readers see a whole old or whole new object (S3 PUT is atomic), so **no locking is needed**. |
 | **ccache folder** (the compiled files) | **Per user and per machine by default** (`~/.cache/abc-superbuild/ccache`). Nothing is shared unless you set it up (section 4). A new person starts cold. |
 | **ccache snapshots in the artifact cache** (`ABC_CCACHE_REMOTE=1`) | A snapshot is the **whole folder as one object**. Two people saving the same snapshot name: *last writer wins and the other's entries are lost*. Let only CI write them (`ABC_CCACHE_PUSH=0` for everyone else). |
 | **Expiry** | `ci/prune-cache.sh` deletes by last use. Safe with many users: use refreshes the timestamp (at most daily). |
@@ -24,7 +24,7 @@ s3://<bucket>/<prefix>/ccache/<tool-id>/<branch>.tar.zst    optional ccache snap
 Rules that keep it working:
 - **One prefix for everybody** (all developers, all CI). Never put a user name, branch, pipeline id or date in `ABC_CACHE_URL`; that makes every person a separate cache. (`bench.sh` does this on purpose, with a throw-away prefix.)
 - Toolchain differences belong in the **key**, not in the path. They are already there.
-- Grant everyone `GetObject` + `ListBucket`; grant `PutObject` to whoever should write (`ci/iam-policy.example.json`). A developer without `PutObject` simply never contributes, and the build prints `built (upload failed)`.
+- Grant everyone `GetObject` + `ListBucket`; grant `PutObject`/`DeleteObject` only to the CI role (`ci/iam-policy.example.json`). Developers do not upload by default, so they print `built (stored locally; not uploaded)`.
 
 ## 2. Find out what is wrong in 10 minutes
 
@@ -52,7 +52,7 @@ The two most useful facts:
 | 5 | **ccache is not shared at all** (it's per user), or snapshots overwrite each other. | each new person/runner starts cold; hit rate recovers only after their first build | Section 4 |
 | 6 | **A machine can't unpack what others wrote**: CI writes `.tar.zst`, a machine without `zstd` only looks for `.tar.gz`. | everything misses on that machine only. Older versions: silently. | Install `zstd` in every image. This version prints `exists as .tar.zst but zstd is not installed`; `--doctor` flags it. |
 | 7 | **Components are "dirty"**: untracked files (editor folders, generated files, a stray `build/`) inside a submodule's folder. | `--doctor` shows `LOCAL CHANGES` for components nobody edited | Add the junk to the **submodule's** `.gitignore`. |
-| 8 | **Writes are failing**: developers lack `s3:PutObject`, or `ABC_CACHE_PUSH=0`, or the bucket name is wrong (404 looks like a miss). | nothing new appears in the report; builds print `upload failed` | Permissions; `aws s3 ls s3://<bucket>/<prefix>/pkg/` with the same credentials |
+| 8 | **Nobody is writing**: the nightly `populate` job is not scheduled or is failing (developers are read-only by design), or CI lacks `s3:PutObject`, or the bucket name is wrong (404 looks like a miss). | no new objects under `pkg/`; the schedule shows no recent run | Permissions; `aws s3 ls s3://<bucket>/<prefix>/pkg/` with the same credentials |
 | 9 | **Expiry removes things still in use**: an S3 lifecycle rule (by *creation* date) or too-short prune window. | packages reappear as misses at regular intervals | Prune by last use (`ci/prune-cache.sh`); keep any lifecycle rule much longer (90 days) as a backstop |
 | 10 | **GitLab specifics** (CI only): runner caches not shared between runners; and, if the project setting *"Use separate caches for protected branches"* is on, a feature branch **cannot restore the default branch's ccache cache** (they are stored under different suffixes). | CI ccache hit rate is low on new branches but fine on main | Runner `[runners.cache]` with `Type="s3"`, `Shared=true`; check that project setting (Settings > CI/CD > General pipelines) and, if needed, use `ABC_CCACHE_REMOTE=1` with CI-only writers so snapshots don't depend on GitLab's cache scoping. (The package cache is unaffected: it goes straight to S3 when `ABC_CACHE_URL` is set.) |
 | 11 | **Different `epoch`**: someone bumped `ABC_CACHE_EPOCH` locally or in CI only. | `--why` shows `epoch:` differing | Set it in one place |

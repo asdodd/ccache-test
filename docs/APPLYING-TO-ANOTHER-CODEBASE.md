@@ -22,7 +22,7 @@ This repo is a worked example. It is small and fake (five tiny libraries and an 
 | 10 | **Faster linking and CUDA compiles** (mold/lld, `nvcc --threads 0`, one GPU arch for dev/CI). | see `SPEED.md` |
 | 11 | **Moving the whole thing into an air-gapped network** as comment-only `.py` text files, byte-exact on the way back. | `abc-transfer.py` |
 
-Further reading in this folder: `CACHING.md` (keys, which cache to start from, what makes a key wrong, expiry), `MULTI-USER.md` (several people and machines sharing one cache; **read this before rolling out to a team**), `BRANCHES-HEADERS-CUDA.md` (who should write the cache, detached HEADs, shared headers, GPU architecture policy) and `SPEED.md` (what else makes builds faster, and what is implemented).
+Further reading in this folder: `CACHING.md` (keys, which cache to start from, what makes a key wrong, expiry), `MULTI-USER.md` (several people and machines sharing one cache; **read this before rolling out to a team**), `ROLES-AND-LOCAL-TIER.md` (CI-only writes, nightly populate job, NVMe local tier) and `BRANCHES-HEADERS-CUDA.md` (branches, detached HEADs, shared headers, GPU architecture policy) and `SPEED.md` (what else makes builds faster, and what is implemented).
 
 ## 2. Files to copy, and what to change in each
 
@@ -100,13 +100,13 @@ Also set `KEY_EXCLUDE` for components whose repos carry files that are not part 
 **Check:** `./bench.sh` scenario 2 ("fresh clone, warm") should report a ccache hit rate near 100%. If it doesn't, a compile command still contains an absolute path or a timestamp (`__DATE__`/`__TIME__` are tolerated by the `sloppiness` setting; paths are not). Use `CCACHE_DEBUG=1` to see why.
 
 ### Step 6: The artifact cache backend
-Develop and test with a local folder (the default). Switching to S3 is one variable:
+Develop and test with a local folder (`ABC_CACHE_URL=/some/dir`). Packages are always kept in a local tier too (`ABC_LOCAL_CACHE`, NVMe if present), and **only CI uploads**: `ABC_CACHE_PUSH` defaults to 0 and a nightly job on the develop branch fills the cache (`docs/ROLES-AND-LOCAL-TIER.md`). Switching to S3 is one variable:
 ```bash
 ABC_CACHE_URL=s3://bucket/prefix      # AWS CLI, credentials from instance role/env/profile
 ABC_S3_ENDPOINT=https://...           # VPC endpoint / GovCloud / MinIO if needed
 ABC_S3_ARGS="--region us-gov-west-1"
 ```
-Needs the `aws` CLI and `zstd` in the build image (`zstd` is optional; it falls back to gzip). IAM needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on `bucket/*` and `s3:ListBucket` on the bucket (`ci/iam-policy.example.json`).
+Needs the `aws` CLI and `zstd` in the build image (`zstd` is optional; it falls back to gzip). IAM: everyone `s3:GetObject` and `s3:ListBucket`; only the CI role also `s3:PutObject`, `s3:DeleteObject` (`ci/iam-policy.example.json`).
 
 **Check:** run twice with an empty bucket. The second run (with `_install` and `_build` deleted) should say `cache hit` for every package.
 S3 note: a missing *bucket* looks like a missing *object* (both 404), so a typo in the bucket name shows up as "always a cache miss and nothing uploads". Permission and network errors are printed as warnings.
