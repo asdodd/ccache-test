@@ -227,6 +227,23 @@ cache_fetch_dir() {
   return 1
 }
 
+# cache_publish <name>   upload a package that is already in L1 to the remote, if the remote lacks it.
+# Used by --push to seed the shared cache from a developer machine. Returns 0 if it uploaded.
+cache_publish() {
+  cache_enabled && _l1_applies "$1" || return 1
+  local ext f
+  for ext in "${CACHE_EXTS[@]}"; do
+    f="$L1_ROOT/$1.$ext"; [[ -f $f ]] || continue
+    _cache_has "$1.$ext" && return 1
+    case $CACHE_BACKEND in
+      local) mkdir -p "$(dirname "$CACHE_ROOT/$1.$ext")" && cp "$f" "$CACHE_ROOT/$1.$ext.partial.$$" &&
+             mv -f "$CACHE_ROOT/$1.$ext.partial.$$" "$CACHE_ROOT/$1.$ext" ;;
+      s3) _cache_aws cp "$f" "$CACHE_ROOT/$1.$ext" ;;
+    esac && return 0
+  done
+  return 1
+}
+
 # Keep a copy of a package we just downloaded. Skipped for diagnostic reads (ABC_CACHE_NO_REFRESH=1).
 _l1_adopt() { # <tarball> <name> <ext>
   _l1_applies "$2" && [[ ${ABC_CACHE_NO_REFRESH:-0} != 1 ]] && _l1_put "$1" "$2" "$3" || true

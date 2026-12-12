@@ -57,7 +57,8 @@ Options:
   --build-type TYPE    CMake build type (default: Release, env BUILD_TYPE)
   -j N                 parallel jobs (default: number of CPUs)
   --no-cache           don't use the artifact cache (ccache is still used)
-  --push               upload newly built, clean packages to the remote cache (CI only: see below)
+  --push               upload clean packages to the remote cache: those built now and those only in the
+                       local tier. Meant for CI; developers use it to seed ("hot start") the shared cache.
   --no-push            never upload (this is already the default outside CI)
   --explain            print each component's cache key and what went into it, then exit
   --doctor             diagnose cache misses without building: tools, cache reachability, how
@@ -488,7 +489,10 @@ build_package() {
   rm -rf "$prefix"
   if cache_fetch_dir "pkg/$comp/$key" "$prefix"; then
     echo "$key" >"$prefix/.abc-key"
-    RESULT[$comp]="cache hit"; SECS[$comp]=$(elapsed "$start")
+    RESULT[$comp]="cache hit"
+    # --push also seeds the shared cache with clean packages that were only in the local tier.
+    if [[ $ABC_CACHE_PUSH == 1 && ${DIRTY[$comp]} != 1 ]] && cache_publish "pkg/$comp/$key"; then RESULT[$comp]="cache hit (uploaded from local)"; fi
+    SECS[$comp]=$(elapsed "$start")
     log "$comp ${G}cache hit${N} (key $key) in ${SECS[$comp]}s"
     return
   fi

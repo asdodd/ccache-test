@@ -19,6 +19,16 @@ How it is enforced here:
 
 `--doctor` warns when push is on outside CI.
 
+## Seeding the cache by hand ("hot start", no CI)
+
+When the nightly job doesn't exist yet or you want the cache filled now, a developer with write access to the bucket can seed it from a clean checkout of develop:
+
+```bash
+ABC_CACHE_URL=s3://bucket/prefix ./build.sh --deps-only --push
+```
+
+`--push` uploads every clean package: ones built in this run **and** ones already in the local tier but missing remotely (printed as `cache hit (uploaded from local)`). Packages with local changes are never uploaded. Because of the poisoning risk above, do this from a pristine checkout of reviewed code on a normal build machine, and give the IAM write role to as few people as you can. Use `ABC_CCACHE_PUSH=1 ABC_CCACHE_REMOTE=1` as well if you also want a ccache snapshot written.
+
 ## The nightly populate job
 
 `populate` in `.gitlab-ci.yml` runs on a schedule (CI/CD > Schedules, branch develop, variable `NIGHTLY=1`), as a matrix over build type and GPU-architecture profile (`ci/arch-profiles.conf`, resolved by `ci/arch-profile.sh`). Each leg runs `./build.sh --deps-only` (builds and uploads every package) then `./build.sh --test` (builds the app, refreshes the ccache snapshot).
